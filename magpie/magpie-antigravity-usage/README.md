@@ -16,6 +16,10 @@ magpie plugin add /path/to/cccc-extensions/magpie/magpie-antigravity-usage
 
 打开 Magpie「用量 → 概览」滚动到底部查看「反重力 · 原生订阅」，或从导航栏进入「反重力额度」。
 
+## 发送前预览
+
+启用 [CCCC 反重力预览组件](../../plugins/README.md#agy-preview) 后，面板可显示成员的草稿字节数、请求体大小与发送状态。确认和取消在 CCCC 工作台操作。试算框使用本页输入和上一次主请求大小进行估算。
+
 ## 手动刷新与环境变量
 
 ```bash

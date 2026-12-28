@@ -23,6 +23,8 @@ jobs:
         run: node --test magpie/magpie-antigravity-usage/test/usage.test.mjs
       - name: Test magpie-cccc-usage
         run: node magpie/magpie-cccc-usage/test/run-tests.mjs
+      - name: Test Antigravity request previews
+        run: node --test plugins/agy-preview/bridge.test.cjs
       - name: Test cccc-task-handoff (CLI + MCP)
         run: node --test plugins/cccc-task-handoff/tests/task-handoff.test.mjs plugins/cccc-task-handoff/tests/mcp-server.test.mjs
 

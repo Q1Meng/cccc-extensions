@@ -1,0 +1,22 @@
+{
+  "id": "15-agy-preview",
+  "title": "反重力草稿计量、按轮确认与 Magpie 合并预览",
+  "version": "1.0.0",
+  "base": "0.4.91",
+  "requires": [
+    "14-token-budget-and-rollover"
+  ],
+  "files": [
+    "crates/cccc-daemon/src/ops/codex_voice_analyst/acp/protocol_loop.rs",
+    "crates/cccc-daemon/src/ops/codex_voice_analyst/launch_antigravity.rs",
+    "crates/cccc-daemon/src/ops/local_headless/supervisor.rs",
+    "crates/cccc-web/src/routes/agy_preview.rs",
+    "crates/cccc-web/src/routes/mod.rs",
+    "web/src/components/AgentTab.tsx",
+    "web/src/components/headless/AgyPreview.test.tsx",
+    "web/src/components/headless/AgyPreview.tsx",
+    "web/src/components/headless/MemberUsage.tsx",
+    "web/src/pages/chat/ChatComposer.tsx"
+  ],
+  "sha256": "576b48202bf5c5b653eee2b43bbda35f60cea5e81836bb7591edae1c1ad7ff9a"
+}

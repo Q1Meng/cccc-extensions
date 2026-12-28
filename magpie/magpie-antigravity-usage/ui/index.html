@@ -1,11 +1,40 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>反重力额度</title>
+<title>反重力额度与请求预览</title>
 <style>
 :root{color-scheme:light dark;font:14px/1.55 system-ui,'Microsoft YaHei',sans-serif;color:light-dark(#202630,#eff2f6);--line:light-dark(#dde2ea,#3f4754);--muted:light-dark(#536177,#b6bfce);--blue:light-dark(#2268d9,#82b4ff);--purple:light-dark(#8253bf,#be9cf4)}
 *{box-sizing:border-box}body{margin:0;padding:clamp(14px,3vw,32px)}main{max-width:920px;margin:auto}header,.row,.top{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}header{margin:0 0 18px}h1,h2,p{margin:0}h1{font-size:21px}h2{font-size:16px;display:flex;align-items:center;gap:8px}h2:before{content:'';width:10px;height:10px;border-radius:50%;background:var(--accent)}small,footer,.stamp{font-size:12px;color:var(--muted)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(255px,100%),1fr));gap:12px}section{--accent:var(--blue);padding:16px 18px;border:1px solid var(--line);border-radius:15px}section+section{--accent:var(--purple)}.row{margin-top:14px;font-size:13px}.row b{font-size:19px;font-variant-numeric:tabular-nums}.track{height:7px;border-radius:8px;background:var(--line);overflow:hidden;margin:5px 0}.track i{display:block;height:100%;border-radius:8px;background:var(--accent)}.tag{font-size:12px;color:light-dark(#137357,#7adebd);background:light-dark(#e5f6ee,#183e35);padding:3px 9px;border-radius:12px}footer{margin-top:14px}#warning{color:light-dark(#9e4d0a,#fec882);margin:10px 0}html[data-magpie-panel] body{padding:4px 2px}html[data-magpie-panel] h1{font-size:16px}html[data-magpie-panel] header{margin-bottom:12px}button{background:none;color:inherit;border:1px solid var(--line);border-radius:8px;font:inherit;padding:4px 9px;cursor:pointer}
+#agy-preview{margin:12px 0;--accent:var(--blue);padding:14px 16px;font-variant-numeric:tabular-nums}
+#agy-preview.ag-wait{border-color:light-dark(#d69d32,#a37e3d);--accent:light-dark(#925d00,#ffd57b)}
+#agy-preview .ag-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between}
+#agy-preview .ag-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(135px,100%),1fr));gap:10px;margin-top:7px}
+#agy-preview [data-target]{margin:9px 0;overflow-wrap:anywhere;font-size:13px}
+#agy-preview [data-open]{background:light-dark(#145cba,#c7dbff);color:light-dark(white,#10376c);border:0;padding:6px 12px}
+#agy-preview b{display:block;font-size:17px}
+#agy-preview .ag-hint{margin-top:9px;color:var(--muted)}
+#agy-preview.ag-wait .ag-hint{color:var(--accent)}
+#agy-preview details{margin-top:10px;border-top:1px solid var(--line);padding-top:9px;font-size:13px}
+#agy-preview button,#agy-preview summary{cursor:pointer}
+#agy-preview textarea,#agy-preview select{width:100%;font:inherit;color:inherit;background:transparent;border-radius:8px;border:1px solid var(--line);padding:8px;margin-top:8px}
+#agy-preview [data-reading]{margin:5px 0;font-weight:600}
+
 </style></head>
 <body><main><header><div><div class="top"><h1>Antigravity 订阅额度</h1><span class="tag">只读</span></div><p class="stamp" id="stamp">正在读取本机快照…</p></div><button id="reload" type="button" title="读取本机已同步的数据，不发起模型请求">重读快照</button></header>
 <p id="warning" role="status"></p><div id="groups" class="grid"></div>
+<section id="agy-preview" aria-label="反重力请求体预览">
+  <div class="ag-row">
+    <div class="top"><h2>发送前预览</h2><span data-signal class="tag" role="status">读取中</span></div>
+    <button type="button" data-open>打开 CCCC</button>
+  </div>
+  <select hidden aria-label="选择反重力成员"></select>
+  <div data-target></div>
+  <details>
+    <summary>试算一段文字</summary>
+    <textarea rows="3" aria-label="试算文字" placeholder="仅在本页计算，不会发送或保存内容"></textarea>
+    <div data-reading></div>
+    <small>整包粗估取最近主请求加上这段文字的 JSON 字节增量。上下文、工具、图片变化以实测为准。</small>
+  </details>
+</section>
+
 <footer>数据来自官方 agy CLI 当前账号。桌面版与 CLI 使用同一订阅时共享额度，CCCC 内的反重力用量也计入其中。<br>插件运行时约每 15 分钟查询一次。百分比为剩余额度，重置时间按本机时区显示。</footer></main>
-<script src="_magpie/bridge.js"></script><script src="snapshot.js"></script><script src="view.js"></script></body></html>
+<script src="_magpie/bridge.js"></script><script src="snapshot.js"></script><script src="view.js"></script><script src="preview.js"></script></body></html>

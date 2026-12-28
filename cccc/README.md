@@ -1,9 +1,9 @@
 # CCCC 源码补丁层（`cccc/`）
 
-本目录包含面向官方 **[ChesterRa/cccc](https://github.com/ChesterRa/cccc) `v0.4.91`** 的 14 层有序源码补丁与完整性基线：
+本目录包含面向官方 **[ChesterRa/cccc](https://github.com/ChesterRa/cccc) `v0.4.91`** 的 15 层有序源码补丁与完整性基线：
 
 - `layers.json`：定义补丁应用顺序。
-- `baseline.json`：全部 165 个被改动/新增文件的 SHA-256 校验基线。
+- `baseline.json`：全部 170 个被改动/新增文件的 SHA-256 校验基线。
 - `extensions/<id>/`：每层包含 `manifest.json`（元数据、依赖关系、补丁 SHA-256）与 `extension.patch`。
 
 ## 补丁分层列表
@@ -24,11 +24,12 @@
 | 11 | `11-runtime-extensions` | 扩展中心运行时热开关、项目板、交接员、会话复用与成员上下文用量 |
 | 13 | `13-community-enhancements` | 统一 Magpie 模型配置入口（含 `review_model` 与分工列表管理）、`MAGPIE_URL`/`MAGPIE_CONFIG_DIR`/`AGY_EXE`/`CCCC_CONTEXT_CAP_TOKENS` 便携化、以及跨平台内置插件 `member-numbering`（成员序号自动排号） |
 | 14 | `14-token-budget-and-rollover` | 单任务上下文水位自动换新（默认 70% 触发 + 92% 复用滞回）、防私聊/防凭据泄露的自动公共交接摘要、空闲交接员上下文自动清理、`cccc_actor` MCP 开放 `new_session`（去 `bash` 最小权限）、以及团队派工/交接员精简输出与工具日志裁剪约束 |
+| 15 | `15-agy-preview` | 反重力草稿估算、按轮确认、Magpie 额度页预览。详见[启用说明](../plugins/README.md#agy-preview) |
 
 ## 应用与构建
 
 ```bash
-# 仅下载上游 v0.4.91 并应用 14 层补丁 + 核对 baseline.json
+# 仅下载上游 v0.4.91 并应用 15 层补丁 + 核对 baseline.json
 python3 scripts/kit.py apply 0.4.91 ./cccc-patched
 
 # 完整跑测试并构建独立可执行文件

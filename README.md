@@ -10,7 +10,7 @@
 
 ### 一、CCCC 核心扩展层（`cccc/`，基准 `ChesterRa/cccc v0.4.91`）
 
-采用 **14 层可审计源码补丁 + 运行时扩展中心** 架构，编译后可在 **设置 → 全局 → 扩展中心** 随时热开关、导入导出声明式 JSON 插件或组合模板，无需重新编译。
+采用 **15 层可审计源码补丁 + 运行时扩展中心** 架构，编译后可在 **设置 → 全局 → 扩展中心** 随时热开关、导入导出声明式 JSON 插件或组合模板，无需重新编译。
 
 | 功能分组 | 扩展 ID | 能力说明 |
 | --- | --- | --- |
@@ -18,6 +18,7 @@
 | **成员用量与额度** | `02-member-insights`<br>`quota-rules` | • 成员面板实时展示当前会话上下文 Token 占用、缓存命中率、单次请求体大小<br>• Antigravity 官方 CLI 订阅额度卡片（只读，支持声明式 `quota-rules` 自定义排序与告警阈值） |
 | **消息与权限管理** | `04-group-chat-visibility`<br>`05-codex-chat-replies`<br>`06-private-chat-records`<br>`07-codex-chat-permissions` | • 群聊「组内公开 / 私聊」可见性隔离与按收件人投递/检索<br>• 托管 Codex 发消息/回复内联确认卡与「终端答复 · 仅你可见」对照视图<br>• 一对一私聊记录多选、正文截取与脱链合并转发<br>• Codex 成员发消息 / 回复消息的分级权限（跟随 / 本次运行允许 / 始终允许） |
 | **任务板 · 交接员与会话管理** | `11-project-board`<br>`11-runtime-extensions` (v1.3.0)<br>`14-token-budget-and-rollover` | • 按需项目板（单命中按字数上限附加参考上下文，未命中/歧义 0 字节注入）<br>• AI 交接员（`keeper`）语义归类与需求改写（支持纯 JSON / 代码块容错），离线自动降级为程序规则执行<br>• 按任务/项目自动切分并复用高缓存命中、低成本历史会话（含 65% 复用滞回），支持组级「会话省 Token」开关<br>• **上下文水位自动换新**：单任务长对话达到窗口 70%（可调）时自动切新会话，并仅采集公开群聊与脱敏记录生成 ≤1,400 字公共交接摘要，避免长前缀滚雪球与冷缓存惩罚<br>• 空闲交接员上下文超阈（默认 40K）自动清理；`cccc_actor` MCP 开放 `new_session` 以便交接员无 `bash` 最小权限运行；派工与成员提示词内置精简输出与工具日志裁剪约束 |
+| **反重力发送前预览** | `15-agy-preview` | 可选的草稿字节估算、请求体实测和按轮确认，支持在 Magpie 额度面板查看 |
 | **成员序号自动排号** | `member-numbering` | • 按群组顺序自动为普通成员显示 `1号 · 2号 · …` 前缀（跨平台、无轮询、非破坏性投影，停用立即恢复原名，默认关闭可一键启用） |
 
 ### 二、Magpie 网关插件（`magpie/`）
@@ -27,13 +28,14 @@
 | 目录名 | 插件类型 | 核心能力 |
 | --- | --- | --- |
 | [`magpie/magpie-cccc-usage`](magpie/magpie-cccc-usage/README.md) | 页面 + 用量面板 | 按 CCCC 小组/成员/模型/日期聚合统计 Token、缓存命中率、请求体大小与美元费用；兼容 Python 3.10–3.14+，不含任何对话正文 |
-| [`magpie/magpie-antigravity-usage`](magpie/magpie-antigravity-usage/README.md) | 页面 + 用量面板 | 只读展示官方 `agy` CLI 订阅剩余额度与重置时间，支持动态额度分组，不注册任何代理或登录钩子 |
+| [`magpie/magpie-antigravity-usage`](magpie/magpie-antigravity-usage/README.md) | 页面 + 用量面板 | 展示官方 `agy` CLI 的订阅余量、重置时间和已连接 CCCC 成员的请求体大小 |
 | [`magpie/magpie-context-guard`](magpie/magpie-context-guard/README.md) | 网关请求中间件 | 多规则可配置上下文窗口守卫（内置 `o200k` BPE 精确分词 + Base64 图片 Patch 估算 + `dryRun` 模式），防止超窗请求打爆上游 |
 
 ### 三、声明式扩展包与任务交接插件（`plugins/`）
 
 | 路径 | 形式 | 说明 |
 | --- | --- | --- |
+| [`plugins/agy-preview`](plugins/README.md#agy-preview) | 可选的 Node.js 组件 | 通过 CCCC 确认反重力成员本轮请求，在 Magpie 查看大小与发送状态 |
 | [`plugins/review-replies.json`](plugins/review-replies.json) | 声明式 JSON 插件 | 扩展中心一键导入的快捷回复示例包（`user-review`） |
 | [`plugins/quota-rules.example.json`](plugins/quota-rules.example.json) | 声明式 JSON 插件 | 额度窗口排序与低余额告警阈值规则示例（`quota-rules` v1.0.1） |
 | [`plugins/profile-recommended.json`](plugins/profile-recommended.json) | `cccc-profile-v1` 组合包 | 一键导入推荐的完整扩展组合 |
@@ -41,7 +43,7 @@
 
 ### 四、可选桌面伴侣与跨平台构建工具（`desktop/`、`scripts/`）
 
-- [`scripts/kit.py`](scripts/kit.py)：跨平台（Windows / macOS / Linux）统一管理器，自动拉取上游 `ChesterRa/cccc v0.4.91`、校验全部 14 层补丁 SHA-256 与基线哈希、编译测试并一键注册 Magpie 插件。
+- [`scripts/kit.py`](scripts/kit.py)：跨平台（Windows / macOS / Linux）统一管理器，自动拉取上游 `ChesterRa/cccc v0.4.91`、校验全部 15 层补丁 SHA-256 与基线哈希、编译测试并一键注册 Magpie 插件。
 - [`desktop/windows-tray`](desktop/windows-tray/README.md)：可选的 Windows `.NET Framework 4.8` 系统托盘启动器，提供端口冲突检测、HMAC 身份握手、安全停服回执校验与快捷方式创建。
 
 ---
@@ -53,7 +55,7 @@
 前置要求：Git、Python 3.10+、Node.js 20+、Rust 1.91+（Windows 另需 MSVC Build Tools / Visual Studio）。
 
 ```bash
-# 查看 14 层补丁完整性与状态
+# 查看 15 层补丁完整性与状态
 python3 scripts/kit.py status
 
 # 仅拉取上游 v0.4.91 并应用全部补丁到指定目录（不编译）
@@ -68,6 +70,9 @@ Windows 用户也可直接双击 `scripts/Manage.cmd` 或 `scripts/Check.cmd`。
 ### 2. 安装 Magpie 网关插件
 
 ```bash
+# 检查已注册、停用和加载失败的插件
+python3 scripts/kit.py magpie-status
+
 # 方式 A：使用脚本一次性自动注册 3 个 Magpie 插件 + 可选的 cccc-task-handoff MCP 服务
 python3 scripts/kit.py magpie-install
 
@@ -105,6 +110,9 @@ magpie plugin add ./magpie/magpie-context-guard/magpie-context-guard.middleware.
 node --test magpie/magpie-context-guard/test/guard.test.mjs
 node --test magpie/magpie-antigravity-usage/test/usage.test.mjs
 node magpie/magpie-cccc-usage/test/run-tests.mjs
+
+# 反重力发送前预览
+node --test plugins/agy-preview/bridge.test.cjs
 
 # cccc-task-handoff CLI + MCP 集成测试
 node --test plugins/cccc-task-handoff/tests/task-handoff.test.mjs plugins/cccc-task-handoff/tests/mcp-server.test.mjs

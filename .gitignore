@@ -14,6 +14,7 @@ Thumbs.db
 
 # Magpie plugin runtime state & lock directories
 magpie/*/state/
+magpie/*/ui/preview-state.js
 magpie/*/.refreshing
 magpie/*/*.tmp*
 

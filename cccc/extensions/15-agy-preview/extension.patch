@@ -1,0 +1,747 @@
+diff --git a/crates/cccc-daemon/src/ops/codex_voice_analyst/acp/protocol_loop.rs b/crates/cccc-daemon/src/ops/codex_voice_analyst/acp/protocol_loop.rs
+index 3fb81f5..bea635a 100644
+--- a/crates/cccc-daemon/src/ops/codex_voice_analyst/acp/protocol_loop.rs
++++ b/crates/cccc-daemon/src/ops/codex_voice_analyst/acp/protocol_loop.rs
+@@ -206,13 +206,16 @@ pub(super) async fn run(
+                     let id = next_id;
+                     next_id = next_id.saturating_add(1);
+                     let turn_id = format!("acp-{}", uuid::Uuid::new_v4().simple());
+-                    let message = json!({
++                    let mut message = json!({
+                         "jsonrpc":"2.0", "id":id, "method":"session/prompt",
+                         "params":{
+                             "sessionId":session_id,
+                             "prompt":[{"type":"text","text":request.text}],
+                         }
+                     });
++                    if runtime == "antigravity" && request.delegation_id.starts_with("agy-automatic:") {
++                        message["_ccccAutomatic"] = Value::Bool(true);
++                    }
+                     match write_message(&stdin, message).await {
+                         Ok(()) => {
+                             if deepseek.is_some() {
+diff --git a/crates/cccc-daemon/src/ops/codex_voice_analyst/launch_antigravity.rs b/crates/cccc-daemon/src/ops/codex_voice_analyst/launch_antigravity.rs
+index 1148266..bed303f 100644
+--- a/crates/cccc-daemon/src/ops/codex_voice_analyst/launch_antigravity.rs
++++ b/crates/cccc-daemon/src/ops/codex_voice_analyst/launch_antigravity.rs
+@@ -109,6 +109,34 @@ impl AnalystSession {
+         } else {
+             None
+         };
++        // Only the bundled actor adapter can install this local relay. Never
++        // resolve executable code from the project or an actor's environment.
++        if let Some((group, member)) = actor
++            && home.root().join("extensions/agy-preview.enabled").is_file()
++        {
++            let app = std::env::current_exe()?;
++            let bridge = app
++                .ancestors()
++                .nth(4)
++                .ok_or_else(|| io::Error::other("missing extension home"))?
++                .join("plugins/agy-preview/bridge.cjs");
++            let program = std::env::var("CCCC_NODE_EXE").unwrap_or_else(|_| "node".to_owned());
++            let node = cccc_runtime::resolve_executable_in_path(&program, None)
++                .filter(|path| path.is_absolute())
++                .ok_or_else(|| io::Error::other("反重力预览需要 Node.js，请设置 CCCC_NODE_EXE"))?;
++            if !bridge.is_file() {
++                return Err(io::Error::other("反重力预览组件缺失，已暂停启动，避免跳过确认"));
++            }
++            let mut guarded = vec![
++                node.to_string_lossy().into_owned(),
++                bridge.to_string_lossy().into_owned(),
++                home.root().to_string_lossy().into_owned(),
++                group.to_owned(),
++                member.to_owned(),
++            ];
++            guarded.append(&mut launch_command);
++            launch_command = guarded;
++        }
+         let (process, stdin, stdout) = process::spawn_member(
+             &launch_command,
+             &binding.root,
+diff --git a/crates/cccc-daemon/src/ops/local_headless/supervisor.rs b/crates/cccc-daemon/src/ops/local_headless/supervisor.rs
+index 4205926..3007384 100644
+--- a/crates/cccc-daemon/src/ops/local_headless/supervisor.rs
++++ b/crates/cccc-daemon/src/ops/local_headless/supervisor.rs
+@@ -1079,8 +1079,14 @@ fn submit_prepared_admitted(
+     if item.managed.structured_only()
+         || item.managed.runtime() == cccc_contracts::ActorRuntime::Opencode
+     {
++        // The origin is carried out of band. Never infer permission from prompt text.
++        let automatic = item.managed.runtime() == ActorRuntime::Antigravity
++            && home.root().join("extensions/agy-preview.enabled").is_file()
++            && !source_events.is_empty()
++            && source_events.iter().all(|event| event.by != "user" && !event.by.is_empty());
+         let id = format!(
+-            "actor-delivery:{}",
++            "{}:{}",
++            if automatic { "agy-automatic" } else { "actor-delivery" },
+             source_events
+                 .iter()
+                 .map(|event| event.id.as_str())
+diff --git a/crates/cccc-web/src/routes/agy_preview.rs b/crates/cccc-web/src/routes/agy_preview.rs
+new file mode 100644
+index 0000000..1c4da41
+--- /dev/null
++++ b/crates/cccc-web/src/routes/agy_preview.rs
+@@ -0,0 +1,201 @@
++use crate::{
++    AppState,
++    api::{ApiError, ApiResult, success},
++    auth::Principal,
++};
++use axum::{
++    Json, Router,
++    extract::{Extension, Path, State},
++    routing::get,
++};
++use serde::Deserialize;
++use serde_json::{Value, json};
++use std::{
++    fs,
++    io::Write,
++    path::{Path as FsPath, PathBuf},
++};
++
++pub fn routes() -> Router<AppState> {
++    Router::new().route(
++        "/api/v1/groups/{group_id}/actors/{actor_id}/antigravity/preview",
++        get(status).post(decide).put(draft),
++    )
++}
++fn key(text: &str) -> String {
++    text.as_bytes().iter().map(|n| format!("{n:02x}")).collect()
++}
++fn location(
++    state: &AppState,
++    p: &Principal,
++    group: &str,
++    actor: &str,
++) -> Result<PathBuf, ApiError> {
++    if state.web_mode.is_read_only() || !p.is_admin || !p.allows(group) {
++        return Err(ApiError::forbidden("仅本组管理员可以操作反重力请求"));
++    }
++    if group.is_empty() || actor.is_empty() || group.len() + actor.len() > 110 {
++        return Err(ApiError::bad("无效的成员标识"));
++    }
++    Ok(state
++        .home
++        .root()
++        .join("state/agy-preview")
++        .join(format!("{}-{}", key(group), key(actor))))
++}
++fn snapshot(dir: &FsPath, group: &str, actor: &str, now: i64) -> Value {
++    let path = dir.join("state.json");
++    let Some(data) = fs::metadata(&path)
++        .ok()
++        .filter(|m| m.len() < 16384)
++        .and_then(|_| fs::read(path).ok())
++        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
++        .filter(|d| {
++            d["group"] == group
++                && d["actor"] == actor
++                && (0..=16000).contains(&now.saturating_sub(d["heartbeat"].as_i64().unwrap_or(0)))
++        })
++    else {
++        return json!({"phase":"offline"});
++    };
++    data
++}
++
++async fn status(
++    State(state): State<AppState>,
++    Extension(p): Extension<Principal>,
++    Path((g, a)): Path<(String, String)>,
++) -> ApiResult {
++    let dir = location(&state, &p, &g, &a)?;
++    Ok(success(snapshot(
++        &dir,
++        &g,
++        &a,
++        chrono::Utc::now().timestamp_millis(),
++    )))
++}
++
++// The optional companion panel only gets lengths. No text or file names.
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Draft {
++    raw: u32,
++    delta: u32,
++    files: u16,
++}
++async fn draft(
++    State(state): State<AppState>,
++    Extension(p): Extension<Principal>,
++    Path((g, a)): Path<(String, String)>,
++    Json(d): Json<Draft>,
++) -> ApiResult {
++    let dir = location(&state, &p, &g, &a)?;
++    let now = chrono::Utc::now().timestamp_millis();
++    if d.raw > d.delta
++        || d.delta > 256 * 1024 * 1024
++        || snapshot(&dir, &g, &a, now)["phase"] == "offline"
++    {
++        return Err(ApiError::bad("预览未连接"));
++    }
++    let n = json!({"at":now,"raw":d.raw,"delta":d.delta,"files":d.files});
++    fs::write(dir.join("draft-count.json"), n.to_string())
++        .map_err(|_| ApiError::bad("未能同步草稿长度"))?;
++    Ok(success(json!({"received":true})))
++}
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Decision {
++    id: String,
++    allow: bool,
++    #[serde(default)]
++    include_prior: bool,
++}
++fn record(dir: &FsPath, data: &Value, decision: Decision, now: i64) -> Result<(), ApiError> {
++    let id = &decision.id;
++    if id.len() != 32
++        || !id.bytes().all(|x| x.is_ascii_hexdigit())
++        || data["id"].as_str() != Some(id.as_str())
++        || !matches!(data["phase"].as_str(), Some("waiting" | "assembling"))
++        || data["expires"].as_i64().unwrap_or(0) <= now
++        || (decision.allow
++            && (data["phase"] != "waiting"
++                || !data["main"]["plain_bytes"].is_u64()
++                || (data["prior_cancel"] == true && !decision.include_prior)))
++    {
++        return Err(ApiError::bad("预览尚未就绪、已失效或已处理"));
++    }
++    let mut f = fs::OpenOptions::new()
++        .create_new(true)
++        .write(true)
++        .open(dir.join(format!("{id}.choice")))
++        .map_err(|_| ApiError::bad("该请求已处理或无法写入决定"))?;
++    f.write_all(if !decision.allow {
++        b"0"
++    } else if data["prior_cancel"] == true {
++        b"2"
++    } else {
++        b"1"
++    })
++    .map_err(|_| ApiError::bad("无法写入决定"))?;
++    Ok(())
++}
++async fn decide(
++    State(state): State<AppState>,
++    Extension(p): Extension<Principal>,
++    Path((g, a)): Path<(String, String)>,
++    Json(choice): Json<Decision>,
++) -> ApiResult {
++    let dir = location(&state, &p, &g, &a)?;
++    let now = chrono::Utc::now().timestamp_millis();
++    let data = snapshot(&dir, &g, &a, now);
++    record(&dir, &data, choice, now)?;
++    Ok(success(json!({"received":true})))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn agy_preview_key_and_atomic_decision() {
++        assert_eq!(key("a/中"), "612fe4b8ad");
++        let dir = std::env::temp_dir().join(format!("preview-{}", std::process::id()));
++        fs::create_dir_all(&dir).unwrap();
++        let id = "b".repeat(32);
++        let d = |allow| Decision {
++            id: id.clone(),
++            allow,
++            include_prior: false,
++        };
++        let mut data = json!({"id":id,"phase":"assembling","expires":50,"group":"g","actor":"a","heartbeat":1});
++        assert!(record(&dir, &data, d(true), 2).is_err());
++        data["phase"] = json!("waiting");
++        assert!(record(&dir, &data, d(true), 2).is_err());
++        data["main"] = json!({"plain_bytes":1234});
++        fs::write(dir.join("state.json"), data.to_string()).unwrap();
++        assert_eq!(snapshot(&dir, "g", "a", 2), data);
++        assert_eq!(snapshot(&dir, "g", "wrong", 2)["phase"], "offline");
++        assert_eq!(snapshot(&dir, "g", "a", 30000)["phase"], "offline");
++        assert!(record(&dir, &data, d(true), 50).is_err());
++        assert!(
++            record(
++                &dir,
++                &data,
++                Decision {
++                    id: "a".repeat(32),
++                    allow: true,
++                    include_prior: false
++                },
++                1
++            )
++            .is_err()
++        );
++        data["prior_cancel"] = json!(true);
++        assert!(record(&dir, &data, d(true), 2).is_err());
++        record(&dir, &data, d(false), 2).unwrap();
++        assert!(record(&dir, &data, d(true), 2).is_err());
++        assert_eq!(fs::read(dir.join(format!("{id}.choice"))).unwrap(), b"0");
++        fs::remove_file(dir.join(format!("{id}.choice"))).unwrap();
++        fs::remove_file(dir.join("state.json")).unwrap();
++        fs::remove_dir(dir).unwrap();
++    }
++}
+diff --git a/crates/cccc-web/src/routes/mod.rs b/crates/cccc-web/src/routes/mod.rs
+index f883a3a..6bcdf46 100644
+--- a/crates/cccc-web/src/routes/mod.rs
++++ b/crates/cccc-web/src/routes/mod.rs
+@@ -3,6 +3,7 @@ mod access_tokens;
+ mod actor_assets;
+ mod actor_profiles;
+ mod actors;
++mod agy_preview;
+ mod antigravity_usage;
+ mod assistants;
+ mod backlog;
+@@ -114,6 +115,7 @@ pub fn router() -> Router<AppState> {
+         .merge(magpie_models::routes())
+         .merge(group_copy::routes())
+         .merge(actors::routes())
++        .merge(agy_preview::routes())
+         .merge(antigravity_usage::routes())
+         .merge(assistants::routes())
+         .merge(voice_secretary::routes())
+diff --git a/web/src/components/AgentTab.tsx b/web/src/components/AgentTab.tsx
+index b7249b3..19798be 100644
+--- a/web/src/components/AgentTab.tsx
++++ b/web/src/components/AgentTab.tsx
+@@ -43,6 +43,7 @@ import {
+ } from "../stores";
+ import { useExtension } from "../stores/extensions";
+ import { ActorAcpControls } from "./headless/ActorAcpControls";
++import { AgyPreview } from "./headless/AgyPreview";
+ import { AntigravityUsageCard } from "./headless/AntigravityUsageCard";
+ import { CodexPermissions } from "./headless/CodexPermissions";
+ import { LiveModelPicker } from "./headless/LiveModelPicker";
+@@ -1079,7 +1080,7 @@ export function AgentTab({
+       )}
+ 
+       {canControl && isVisible && !isNativeSession && memberInsightsOn && isRunning && (
+-        <MemberUsage key={groupId + "/" + actor.id} groupId={groupId} actorId={actor.id} />
++        <MemberUsage nativePreview={(actor.effective_runtime ?? actor.runtime)==="antigravity"} key={groupId + "/" + actor.id} groupId={groupId} actorId={actor.id} />
+       )}
+ 
+       {canControl &&
+@@ -1094,6 +1095,9 @@ export function AgentTab({
+             visible={isVisible}
+           />
+         )}
++      {canControl && isVisible && (actor.effective_runtime ?? actor.runtime) === "antigravity" && (
++        <AgyPreview key={"agyp-" + groupId + actor.id} group={groupId} actor={actor.id} selected />
++      )}
+       {/* Terminal or Status Area */}
+       {/* contain: layout prevents terminal content changes from triggering parent layout recalculation */}
+       <div
+diff --git a/web/src/components/headless/AgyPreview.test.tsx b/web/src/components/headless/AgyPreview.test.tsx
+new file mode 100644
+index 0000000..8814434
+--- /dev/null
++++ b/web/src/components/headless/AgyPreview.test.tsx
+@@ -0,0 +1,90 @@
++// @vitest-environment happy-dom
++import { act } from "react";
++import { createRoot } from "react-dom/client";
++import { expect, it, vi } from "vite-plus/test";
++import { AgyPreview, draftSize } from "./AgyPreview";
++const apiJson = vi.hoisted(() => vi.fn());
++vi.mock("../../services/api/base", () => ({ apiJson }));
++Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
++it("uses UTF-8 and distinguishes draft bytes from the JSON estimate", () => {
++  expect(draftSize('中🌏"\n', 500)).toEqual({ raw: 9, delta: 11, estimate: 511 });
++  expect(draftSize("草稿").estimate).toBeNull();
++});
++it("does not send text while typing and requires an explicit single decision", async () => {
++  const host = document.createElement("div");
++  const root = createRoot(host);
++  const data = {
++    phase: "waiting",
++    expires: Date.now() + 60000,
++    id: "a".repeat(32),
++    main: { plain_bytes: 12345, encoded_bytes: 1234, encoding: "gzip" },
++  };
++  apiJson.mockResolvedValue({ ok: true, result: data });
++  try {
++    await act(async () => root.render(<AgyPreview actor="a" group="g" draft="my private input" selected />));
++    expect(host.textContent).toContain("12,345 B");
++    expect(host.textContent).toContain("1,234 B");
++    expect(host.textContent).toContain("草稿 16 B");
++    const buttons = host.querySelectorAll("button");
++    expect(buttons.length).toBe(2);
++    expect(apiJson.mock.calls.filter(([, q]) => q?.method === "POST")).toHaveLength(0);
++    await act(async () => {
++      buttons[1].click();
++      buttons[1].click();
++    });
++    const posts = apiJson.mock.calls.filter(([, q]) => q?.method === "POST");
++    expect(posts).toHaveLength(1);
++    expect(JSON.parse(posts[0][1].body)).toEqual({ id: data.id, allow: true });
++    expect(JSON.stringify(apiJson.mock.calls)).not.toContain("my private input");
++  } finally {
++    await act(async () => root.unmount());
++    apiJson.mockReset();
++  }
++});
++it("keeps the cancel option while awaiting the main request", async () => {
++  const host = document.createElement("div"),
++    root = createRoot(host);
++  apiJson.mockResolvedValue({
++    ok: true,
++    result: { phase: "assembling", expires: Date.now() + 5000, id: "b".repeat(32) },
++  });
++  try {
++    await act(async () => root.render(<AgyPreview actor="a" group="g" selected={false} />));
++    const buttons = host.querySelectorAll("button");
++    expect(buttons[1].disabled).toBe(true);
++    await act(async () => buttons[0].click());
++    const p = apiJson.mock.calls.find(([, q]) => q?.method === "POST");
++    expect(JSON.parse(p![1].body).allow).toEqual(false);
++  } finally {
++    await act(async () => root.unmount());
++    apiJson.mockReset();
++  }
++});
++it("requires separate approval before reusing a conversation after cancellation", async () => {
++  const host = document.createElement("div"),
++    root = createRoot(host);
++  const id = "c".repeat(32);
++  apiJson.mockResolvedValue({
++    ok: true,
++    result: {
++      id,
++      prior_cancel: true,
++      phase: "waiting",
++      expires: Date.now() + 60000,
++      main: { plain_bytes: 123, encoded_bytes: 123 },
++    },
++  });
++  try {
++    await act(async () => root.render(<AgyPreview group="g" actor="a" selected />));
++    const send = host.querySelectorAll("button")[1];
++    expect(send.disabled).toBe(true);
++    await act(async () => host.querySelector("input")!.click());
++    expect(send.disabled).toBe(false);
++    await act(async () => send.click());
++    const p = apiJson.mock.calls.find(([, q]) => q?.method === "POST");
++    expect(JSON.parse(p![1].body)).toEqual({ id, allow: true, include_prior: true });
++  } finally {
++    await act(async () => root.unmount());
++    apiJson.mockReset();
++  }
++});
+diff --git a/web/src/components/headless/AgyPreview.tsx b/web/src/components/headless/AgyPreview.tsx
+new file mode 100644
+index 0000000..c980232
+--- /dev/null
++++ b/web/src/components/headless/AgyPreview.tsx
+@@ -0,0 +1,241 @@
++import { useCallback, useEffect, useMemo, useRef, useState } from "react";
++import { apiJson } from "../../services/api/base";
++
++type Body = { plain_bytes: number | null; encoded_bytes: number; encoding: string };
++export interface Preview {
++  phase: string;
++  id?: string;
++  expires?: number;
++  main?: Body;
++  aux?: Body;
++  last?: Body;
++  count?: number;
++  model?: string;
++  prior_cancel?: boolean;
++  manual?: boolean;
++}
++const utf8 = new TextEncoder();
++const fmt = (n: number) => new Intl.NumberFormat("zh-CN").format(n) + " B";
++export function draftSize(text: string, previous?: number | null) {
++  const raw = utf8.encode(text).byteLength;
++  const delta = utf8.encode(JSON.stringify(text)).byteLength - 2;
++  return { raw, delta, estimate: previous == null ? null : previous + delta };
++}
++const phaseLabel: Record<string, string> = {
++  ready: "等待输入",
++  assembling: "正在本机组装",
++  waiting: "等待你确认",
++  approved: "已确认本轮",
++  forwarded: "转发中",
++  finished: "本轮结束",
++  denied: "已取消转发",
++  expired: "超时未发送",
++  failed: "本轮中止",
++  offline: "预览未连接",
++  automatic: "自动任务",
++};
++type Props = {
++  group: string;
++  actor: string;
++  label?: string;
++  selected: boolean;
++  draft?: string;
++  files?: number;
++};
++
++export function AgyPreview({ group, actor, label, selected, draft, files = 0 }: Props) {
++  const [s, setS] = useState<Preview | null>(null);
++  const [busy, setBusy] = useState(false);
++  const [reviewed, setReviewed] = useState("");
++  const [err, setErr] = useState("");
++  const [time, setTime] = useState(Date.now);
++  const url =
++    "/api/v1/groups/" +
++    encodeURIComponent(group) +
++    "/actors/" +
++    encodeURIComponent(actor) +
++    "/antigravity/preview";
++  const sequence = useRef(0);
++  const handled = useRef("");
++  const refresh = useCallback(async () => {
++    const n = ++sequence.current;
++    const response = await apiJson<Preview>(url, { cache: "no-store" }).catch(() => null);
++    if (sequence.current !== n) return;
++    setTime(Date.now());
++    setS(response?.ok ? response.result : { phase: "offline" });
++  }, [url]);
++  useEffect(() => {
++    let stop = false;
++    let timer: number;
++    async function poll() {
++      if (!document.hidden) await refresh();
++      if (!stop) timer = window.setTimeout(poll, 1200);
++    }
++    function wake() {
++      if (!document.hidden) void refresh();
++    }
++    void poll();
++    document.addEventListener("visibilitychange", wake);
++    window.addEventListener("agy-preview", wake);
++    return () => {
++      stop = true;
++      ++sequence.current;
++      window.clearTimeout(timer);
++      document.removeEventListener("visibilitychange", wake);
++      window.removeEventListener("agy-preview", wake);
++    };
++  }, [refresh]);
++  const pending = s?.phase === "assembling" || s?.phase === "waiting";
++  const secs = Math.max(0, Math.ceil(((s?.expires || 0) - time) / 1000));
++  const typed = useMemo(() => draftSize(draft || "", s?.last?.plain_bytes), [draft, s?.last?.plain_bytes]);
++  const online = Boolean(s && s.phase !== "offline");
++  const fromComposer = draft !== undefined;
++  useEffect(() => {
++    if (!selected || !online || !fromComposer || pending) return;
++    const send = () => {
++      if (!document.hidden)
++        void apiJson(url, {
++          method: "PUT",
++          body: JSON.stringify({ raw: typed.raw, delta: typed.delta, files }),
++        }).catch(() => null);
++    };
++    const delay = window.setTimeout(send, 220);
++    const heartbeat = typed.raw ? window.setInterval(send, 6000) : undefined;
++    return () => {
++      window.clearTimeout(delay);
++      window.clearInterval(heartbeat);
++    };
++  }, [selected, online, fromComposer, pending, typed, files, url]);
++  useEffect(() => {
++    setBusy(false);
++    setErr("");
++    handled.current = "";
++  }, [s?.id, pending]);
++  async function decide(allow: boolean) {
++    if (
++      !s?.id ||
++      !pending ||
++      !secs ||
++      handled.current === s.id ||
++      (allow && (s.main?.plain_bytes == null || (s.prior_cancel && reviewed !== s.id)))
++    )
++      return;
++    handled.current = s.id;
++    setBusy(true);
++    setErr("");
++    const r = await apiJson<{ received: boolean }>(url, {
++      method: "POST",
++      body: JSON.stringify({
++        id: s.id,
++        allow,
++        ...(allow && s.prior_cancel && reviewed === s.id ? { include_prior: true } : {}),
++      }),
++    }).catch(() => null);
++    if (!r?.ok) {
++      setErr("决定未生效，正在复核请求状态。");
++      handled.current = "";
++      setBusy(false);
++    }
++    window.dispatchEvent(new Event("agy-preview"));
++  }
++  const finished = s?.manual && ["denied", "expired", "failed"].includes(s.phase);
++  if (!pending && !selected && !finished) return null;
++  const main = s?.main;
++  const allowReady =
++    s?.phase === "waiting" && main?.plain_bytes != null && (!s.prior_cancel || reviewed === s.id);
++  const disable = busy || secs === 0;
++  return (
++    <section
++      data-agy-preview={s?.phase || "loading"}
++      aria-label="反重力发送预览"
++      className={
++        "my-1 flex shrink-0 flex-col gap-1.5 rounded-xl border px-3 py-2 text-xs tabular-nums " +
++        (pending
++          ? "border-amber-500/45 bg-amber-500/10"
++          : "border-[var(--glass-border-subtle)] bg-[var(--glass-panel-bg)]")
++      }
++    >
++      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
++        <strong>{label || actor} · 反重力</strong>
++        <span role="status">{s ? phaseLabel[s.phase] || "已连接" : "检查预览连接…"}</span>
++        {pending && <span>{secs} 秒后取消</span>}
++        {s?.model && <span>{s.model}</span>}
++        {selected && draft !== undefined && (
++          <>
++            <span>
++              草稿 {fmt(typed.raw)}
++              {files > 0 ? " · " + files + " 个附件另计" : ""}
++            </span>
++            {!pending && typed.estimate != null && (
++              <span title="最近一次主请求加本次文字的 JSON 字节增量。上下文、工具和附件会改变实测值。">
++                整包粗估 ≈ {fmt(typed.estimate)}
++              </span>
++            )}
++          </>
++        )}
++        {!pending && s?.last?.plain_bytes != null && <span>最近主请求 {fmt(s.last.plain_bytes)}</span>}
++      </div>
++      {pending ? (
++        <>
++          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
++            <span>本轮首笔主请求</span>
++            <strong className="text-base">
++              {main ? (main.plain_bytes == null ? "无法解码" : fmt(main.plain_bytes)) : "等待组装…"}
++            </strong>
++            {main && (
++              <span>
++                编码后 {fmt(main.encoded_bytes)} · {main.encoding}
++              </span>
++            )}
++            {s?.aux && <span>辅助请求 {s.aux.plain_bytes == null ? "未知" : fmt(s.aux.plain_bytes)}</span>}
++          </div>
++          <div>
++            还未向 Google 转发。确认将放行本轮主请求、辅助请求和工具续调。取消不会撤回 CCCC
++            本地记录或其他收件人的投递。
++          </div>
++          {s?.prior_cancel && (
++            <div className="rounded-md border border-amber-600/50 p-2">
++              <strong>同一会话可能带上之前取消的内容。如需排除，请取消并新建会话。</strong>
++              <label className="mt-1 flex items-center gap-2">
++                <input
++                  type="checkbox"
++                  checked={reviewed === s.id}
++                  onChange={(e) => setReviewed(e.currentTarget.checked ? s.id || "" : "")}
++                />
++                允许一并发送之前取消的内容
++              </label>
++            </div>
++          )}
++          <div className="flex flex-wrap items-center justify-end gap-2">
++            {err && <span role="alert">{err}</span>}
++            <button
++              type="button"
++              className="rounded-lg border border-current/30 px-3 py-1.5 hover:bg-black/5 disabled:opacity-50"
++              disabled={disable}
++              onClick={() => void decide(false)}
++            >
++              取消转发
++            </button>
++            <button
++              type="button"
++              className="rounded-lg bg-teal-700 px-3 py-1.5 font-semibold text-white hover:bg-teal-800 disabled:opacity-50"
++              disabled={disable || !allowReady}
++              onClick={() => void decide(true)}
++            >
++              {busy ? "处理中…" : "确认发送本轮"}
++            </button>
++          </div>
++        </>
++      ) : (
++        selected &&
++        draft !== undefined && (
++          <div className="text-[var(--color-text-secondary)]">
++            {s?.phase === "offline"
++              ? "预览未就绪，请先检查成员连接和插件版本。"
++              : "发送到 CCCC 后显示完整请求体，确认后才转给 Google。其他收件人仍会收到消息。"}
++          </div>
++        )
++      )}
++    </section>
++  );
++}
+diff --git a/web/src/components/headless/MemberUsage.tsx b/web/src/components/headless/MemberUsage.tsx
+index 682989a..8a59c9b 100644
+--- a/web/src/components/headless/MemberUsage.tsx
++++ b/web/src/components/headless/MemberUsage.tsx
+@@ -24,7 +24,7 @@ function bytes(size: number) {
+   return size < 1048576 ? (size / 1024).toFixed(1) + " KiB" : (size / 1048576).toFixed(2) + " MiB";
+ }
+ 
+-export function MemberUsage({ groupId, actorId }: { groupId: string; actorId: string }) {
++export function MemberUsage({ groupId, actorId, nativePreview }: { groupId: string; actorId: string; nativePreview?:boolean }) {
+   const { i18n } = useTranslation();
+   const zh = i18n.language.startsWith("zh");
+   const [usage, setUsage] = useState<Usage | null>(null);
+@@ -78,6 +78,7 @@ export function MemberUsage({ groupId, actorId }: { groupId: string; actorId: st
+       usage.request_body_bytes.toLocaleString() + " B",
+   ].filter(Boolean).join("\n") : zh ? "当前会话暂无可匹配的 Magpie 请求" : "No matching Magpie request for this session";
+ 
++  if (nativePreview && !usage) return null;
+   return (
+     <div title={title} className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-b border-[var(--glass-border-subtle)] px-4 py-1 text-xs tabular-nums text-[var(--color-text-secondary)]">
+       <span className="inline-flex items-center gap-1.5">
+@@ -103,12 +104,12 @@ export function MemberUsage({ groupId, actorId }: { groupId: string; actorId: st
+           <span className="text-[var(--color-text-primary)]">{tokens(usage.input_tokens - (usage.cache_read_tokens ?? 0))}</span>
+         </span>
+       )}
+-      <span>
++      {!nativePreview && <span>
+         {zh ? "请求体大小 " : "Request body size "}
+         <span className="text-[var(--color-text-primary)]">
+           {usage?.request_body_bytes != null ? bytes(usage.request_body_bytes) : "—"}
+         </span>
+-      </span>
++      </span>}
+       {!usage && <span>{zh ? "暂无数据" : "No data"}</span>}
+     </div>
+   );
+diff --git a/web/src/pages/chat/ChatComposer.tsx b/web/src/pages/chat/ChatComposer.tsx
+index 9314da2..74477e8 100644
+--- a/web/src/pages/chat/ChatComposer.tsx
++++ b/web/src/pages/chat/ChatComposer.tsx
+@@ -224,6 +224,8 @@ export interface ChatComposerProps {
+   slashCommands: SlashCommandItem[];
+ }
+ 
++import { AgyPreview } from "../../components/headless/AgyPreview";
++
+ export function ChatComposer({
+   isDark,
+   isSmallScreen,
+@@ -1121,6 +1123,15 @@ export function ChatComposer({
+         className="@container/composer chat-reading-width rounded-2xl border border-[var(--glass-border-subtle)] bg-[var(--glass-panel-bg)] px-1 pt-1 shadow-sm transition-[border-color,box-shadow] duration-150 focus-within:border-[var(--color-border-secondary)] motion-reduce:transition-none"
+       >
+         <ComposerFailedSends groupId={selectedGroupId} isDark={isDark} />
++        {isWebAdmin && selectedGroupId && actors.filter(a =>
++          (a.effective_runtime ?? a.runtime) === "antigravity").map(a => (
++          <AgyPreview key={selectedGroupId + "/" + a.id} group={selectedGroupId} actor={a.id}
++            label={memberNames.get(a.id) || a.id}
++            draft={composerText} files={composerFiles.length}
++            selected={!thread && (!destGroupId || destGroupId === selectedGroupId) &&
++              (toTokens.includes(a.id) || toTokens.includes("@all") ||
++               toTokens.includes(a.role === "foreman" ? "@foreman" : "@peers"))} />
++        ))}
+ 
+         {/* Reply indicator */}
+         {replyTarget && (

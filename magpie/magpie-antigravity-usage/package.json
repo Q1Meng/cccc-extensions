@@ -1,7 +1,7 @@
 {
   "name": "magpie-antigravity-usage",
-  "version": "1.1.0",
-  "description": "Read-only Antigravity subscription quota panel for Magpie gateway.",
+  "version": "1.2.0",
+  "description": "Read-only Antigravity quota panel with optional CCCC request size previews for Magpie.",
   "private": true,
   "type": "module",
   "main": "index.js",
