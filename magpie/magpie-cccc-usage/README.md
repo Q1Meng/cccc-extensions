@@ -17,6 +17,12 @@ magpie plugin add /path/to/cccc-extensions/magpie/magpie-cccc-usage
 
 重启或重载 Magpie 后，在「用量 → 概览」底部或左侧导航「CCCC 小组用量」即可查看。
 
+### 从 1.1.0 恢复
+
+Magpie 会把入口导出的每个函数当作插件调用。1.1.0 误导出了两个采集辅助函数，可能在启动时出现 `Spread syntax requires ...iterable`。1.1.1 已将辅助函数移到 `collector.js`。
+
+在仓库根目录运行 `python scripts/kit.py magpie-status`，核对当前注册路径。将该目录的 `index.js`、`collector.js`、`refresh.js` 和版本信息一起更新，保留 `state/` 和 `ui/snapshot.js`。若显示「已停用」，在 Magpie 的插件列表中开启「CCCC 小组用量」。刷新后可在面板顶部核对同步时间。
+
 ## 手动刷新与环境变量
 
 插件运行时每 60 秒后台同步一次（不阻塞请求路径）。如需立即强制刷新：

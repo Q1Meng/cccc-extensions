@@ -1,4 +1,4 @@
-import { runCollector } from "./index.js";
+import { runCollector } from "./collector.js";
 
 runCollector(["--force"], (error, stdout, stderr) => {
   if (stdout) process.stdout.write(stdout);

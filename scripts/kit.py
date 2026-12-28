@@ -23,6 +23,7 @@ import subprocess as sp
 import sys
 import urllib.request as web
 import zipfile
+from magpie_plugins import plugin_status, registration
 
 SCRIPTS = Path(__file__).resolve().parent
 REPO = SCRIPTS.parent
@@ -295,20 +296,19 @@ def build(v: str, core_only: bool = False, probe: bool = False) -> None:
 def magpie_sync(install: bool = False) -> None:
     check(MAGPIE_EXE.is_file() or shutil.which(str(MAGPIE_EXE)) is not None, "未找到 Magpie CLI，请安装 Magpie 或设置 MAGPIE_EXE。")
     data = magpie_json("plugin", "list", "--json")
-    registered = {Path(p["spec"]).resolve() for p in data.get("plugins", []) if not str(p.get("spec", "")).startswith("@")}
-    loaded_specs = {Path(p["spec"]).resolve(): p for p in data.get("loaded", []) if not str(p.get("spec", "")).startswith("@")}
 
     for name, target in MAGPIE_PLUGINS:
         resolved = target.resolve()
         check(resolved.exists(), f"缺少插件文件：{resolved}")
-        exists = resolved in registered
-        if not exists and install:
+        plugin = registration(data, name, resolved)
+        if plugin is None and install:
             res = run_capture(MAGPIE_EXE, "plugin", "add", resolved)
             check(res.returncode == 0, f"注册 {name} 失败：{res.stderr.strip() or res.stdout.strip()}")
-            exists = True
-        loaded = loaded_specs.get(resolved)
-        state = "已加载" if loaded else ("已注册（重启/重载 Magpie 生效）" if exists else "未注册")
-        print(f"  [Magpie] {name:26s} {state}  ({resolved})")
+            data = magpie_json("plugin", "list", "--json")
+            plugin = registration(data, name, resolved)
+            check(plugin is not None, f"未找到 {name} 的注册记录")
+        location = plugin["spec"] if plugin else resolved
+        print(f"  [Magpie] {name:26s} {plugin_status(data, plugin)}  ({location})")
 
     # Optional MCP tool registration for cccc-task-handoff
     mcp_script = (PLUGINS_DIR / "cccc-task-handoff" / "scripts" / "mcp-server.mjs").resolve()
