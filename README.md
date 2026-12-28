@@ -10,14 +10,14 @@
 
 ### 一、CCCC 核心扩展层（`cccc/`，基准 `ChesterRa/cccc v0.4.91`）
 
-采用 **13 层可审计源码补丁 + 运行时扩展中心** 架构，编译后可在 **设置 → 全局 → 扩展中心** 随时热开关、导入导出声明式 JSON 插件或组合模板，无需重新编译。
+采用 **14 层可审计源码补丁 + 运行时扩展中心** 架构，编译后可在 **设置 → 全局 → 扩展中心** 随时热开关、导入导出声明式 JSON 插件或组合模板，无需重新编译。
 
 | 功能分组 | 扩展 ID | 能力说明 |
 | --- | --- | --- |
 | **模型与思考强度**<br>*(Magpie 网关统一管理)* | `01-live-models`<br>`03-magpie-catalog`<br>`08-magpie-global`<br>`09-team-effort`<br>`10-model-ownership`<br>`12-codex-modes` | • 成员运行中无感切换线路/模型与思考强度，不改 Magpie 全局配置<br>• 分组目录、跨线路搜索、全局 Runtime（Chet / 语音秘书）统一走 Magpie 目录<br>• 总工程师按任务难度自动调档（`low`→`max`）、失败 `blocked`/`retry` 自动升档<br>• 手动选模持久化保护 + 临时换模/切回人工审批（60 秒超时保守回退）<br>• 支持在扩展中心直接从 Magpie 目录配置成员模型、核心审计临时模型（`review_model`）并管理已有分工<br>• Codex 原生档位、`∞ Persistent` 持续模式、以及 `Ultra` 并行调度组内 Pi 子代理 |
 | **成员用量与额度** | `02-member-insights`<br>`quota-rules` | • 成员面板实时展示当前会话上下文 Token 占用、缓存命中率、单次请求体大小<br>• Antigravity 官方 CLI 订阅额度卡片（只读，支持声明式 `quota-rules` 自定义排序与告警阈值） |
 | **消息与权限管理** | `04-group-chat-visibility`<br>`05-codex-chat-replies`<br>`06-private-chat-records`<br>`07-codex-chat-permissions` | • 群聊「组内公开 / 私聊」可见性隔离与按收件人投递/检索<br>• 托管 Codex 发消息/回复内联确认卡与「终端答复 · 仅你可见」对照视图<br>• 一对一私聊记录多选、正文截取与脱链合并转发<br>• Codex 成员发消息 / 回复消息的分级权限（跟随 / 本次运行允许 / 始终允许） |
-| **任务板 · 交接员与会话管理** | `11-project-board`<br>`11-runtime-extensions` (v1.3.0) | • 按需项目板（单命中按字数上限附加参考上下文，未命中/歧义 0 字节注入）<br>• AI 交接员（`keeper`）语义归类与需求改写，离线自动降级为程序规则执行<br>• 按任务/项目自动切分并复用高缓存命中、低成本历史会话，支持组级「会话省 Token」开关 |
+| **任务板 · 交接员与会话管理** | `11-project-board`<br>`11-runtime-extensions` (v1.3.0)<br>`14-token-budget-and-rollover` | • 按需项目板（单命中按字数上限附加参考上下文，未命中/歧义 0 字节注入）<br>• AI 交接员（`keeper`）语义归类与需求改写（支持纯 JSON / 代码块容错），离线自动降级为程序规则执行<br>• 按任务/项目自动切分并复用高缓存命中、低成本历史会话（含 65% 复用滞回），支持组级「会话省 Token」开关<br>• **上下文水位自动换新**：单任务长对话达到窗口 70%（可调）时自动切新会话，并仅采集公开群聊与脱敏记录生成 ≤1,400 字公共交接摘要，避免长前缀滚雪球与冷缓存惩罚<br>• 空闲交接员上下文超阈（默认 40K）自动清理；`cccc_actor` MCP 开放 `new_session` 以便交接员无 `bash` 最小权限运行；派工与成员提示词内置精简输出与工具日志裁剪约束 |
 | **成员序号自动排号** | `member-numbering` | • 按群组顺序自动为普通成员显示 `1号 · 2号 · …` 前缀（跨平台、无轮询、非破坏性投影，停用立即恢复原名，默认关闭可一键启用） |
 
 ### 二、Magpie 网关插件（`magpie/`）
@@ -41,7 +41,7 @@
 
 ### 四、可选桌面伴侣与跨平台构建工具（`desktop/`、`scripts/`）
 
-- [`scripts/kit.py`](scripts/kit.py)：跨平台（Windows / macOS / Linux）统一管理器，自动拉取上游 `ChesterRa/cccc v0.4.91`、校验全部 13 层补丁 SHA-256 与基线哈希、编译测试并一键注册 Magpie 插件。
+- [`scripts/kit.py`](scripts/kit.py)：跨平台（Windows / macOS / Linux）统一管理器，自动拉取上游 `ChesterRa/cccc v0.4.91`、校验全部 14 层补丁 SHA-256 与基线哈希、编译测试并一键注册 Magpie 插件。
 - [`desktop/windows-tray`](desktop/windows-tray/README.md)：可选的 Windows `.NET Framework 4.8` 系统托盘启动器，提供端口冲突检测、HMAC 身份握手、安全停服回执校验与快捷方式创建。
 
 ---
@@ -53,7 +53,7 @@
 前置要求：Git、Python 3.10+、Node.js 20+、Rust 1.91+（Windows 另需 MSVC Build Tools / Visual Studio）。
 
 ```bash
-# 查看 13 层补丁完整性与状态
+# 查看 14 层补丁完整性与状态
 python3 scripts/kit.py status
 
 # 仅拉取上游 v0.4.91 并应用全部补丁到指定目录（不编译）
@@ -89,7 +89,10 @@ magpie plugin add ./magpie/magpie-context-guard/magpie-context-guard.middleware.
 | `CCCC_HOME` | `~/.cccc`（或同级 `CCCC/data`） | CCCC 工作数据目录 |
 | `CCCC_WEB_URL` / `CCCC_WEB_PORT` | `http://127.0.0.1:8848` | `magpie-cccc-usage` 与 `cccc-task-handoff` 查询的本地 CCCC Web 地址 |
 | `CCCC_ACCESS_TOKEN` | *(空)* | 启用鉴权时的可选 Bearer Token |
-| `CCCC_CONTEXT_CAP_TOKENS` | *(不限，默认按模型窗口 90%)* | 任务板会话复用时的可选全局上下文软上限 |
+| `CCCC_CONTEXT_CAP_TOKENS` | *(不限，默认按模型窗口)* | 任务板会话水位与复用时的可选全局上下文上限 |
+| `CCCC_SESSION_ROLLOVER_RATIO` | `0.70`（`0.40`–`0.90`） | 单任务上下文自动换新水位比例（历史复用自动按 92% 滞回拦截，防反复换新） |
+| `CCCC_SESSION_ROLLOVER_TOKENS` | *(空，按比例计算)* | 绝对 Token 换新阈值覆盖（最低 `16000`；设为 `0` 或 `off` 可关闭自动换新） |
+| `CCCC_KEEPER_RESET_TOKENS` | `40000` | 无状态交接员（`keeper`）完全空闲且上下文超该阈值时自动换新会话（`0`/`off` 关闭） |
 | `AGY_EXE` | 自动探测 `PATH` 中的 `agy` | CCCC 额度接口与 `magpie-antigravity-usage` 调用的官方 CLI |
 | `CCCC_PYTHON` / `CCCC_NODE_EXE` | 自动探测 `PATH` | 跨平台脚本与插件子进程解释器路径 |
 

@@ -1,0 +1,20 @@
+{
+  "id": "14-token-budget-and-rollover",
+  "title": "上下文水位自动换新、公共交接摘要、空闲交接员自重置与输出裁剪约束",
+  "version": "1.0.0",
+  "base": "0.4.91",
+  "requires": [
+    "13-community-enhancements"
+  ],
+  "files": [
+    "crates/cccc-daemon/src/ops/keeper_route.rs",
+    "crates/cccc-daemon/src/ops/keeper_route/brief.rs",
+    "crates/cccc-daemon/src/ops/keeper_route/reuse.rs",
+    "crates/cccc-daemon/src/ops/keeper_route/sessions.rs",
+    "crates/cccc-daemon/src/ops/local_headless/team_assignment.rs",
+    "crates/cccc-daemon/src/ops/local_headless/team_effort/tests.rs",
+    "crates/cccc-mcp/src/actions.rs",
+    "resources/mcp_tools.json"
+  ],
+  "sha256": "9fcbef556bee619814940af66f3f8bad7eeb6e5b87513ca4de26c7ee9e0d14a9"
+}
