@@ -1,0 +1,27 @@
+{
+  "id": "13-community-enhancements",
+  "title": "统一 Magpie 网关模型配置、核心审计模型管理、便携环境变量与成员序号自动排号插件",
+  "version": "1.0.0",
+  "base": "0.4.91",
+  "requires": [
+    "11-runtime-extensions"
+  ],
+  "files": [
+    "crates/cccc-core/src/extensions.rs",
+    "crates/cccc-core/src/extensions/catalog.json",
+    "crates/cccc-core/src/extensions/setup.rs",
+    "crates/cccc-core/src/extensions/tests.rs",
+    "crates/cccc-daemon/src/lib.rs",
+    "crates/cccc-daemon/src/ops/actor_listing.rs",
+    "crates/cccc-daemon/src/ops/keeper_route/reuse.rs",
+    "crates/cccc-daemon/src/ops/local_headless/team_assignment.rs",
+    "crates/cccc-daemon/src/ops/magpie.rs",
+    "crates/cccc-daemon/src/ops/magpie/usage.rs",
+    "crates/cccc-web/src/routes/antigravity_usage.rs",
+    "crates/cccc-web/src/routes/magpie_models.rs",
+    "web/src/components/modals/settings/ExtensionCenter.test.tsx",
+    "web/src/components/modals/settings/ExtensionCenter.tsx",
+    "web/src/stores/extensions.ts"
+  ],
+  "sha256": "efd70f562b5d9b8911b32c0f9c36babed51d21b794446b4cbf2fd364f3987e7e"
+}

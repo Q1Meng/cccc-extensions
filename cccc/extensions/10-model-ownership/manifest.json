@@ -1,0 +1,31 @@
+{
+  "id": "10-model-ownership",
+  "title": "手选模型保存与换模确认",
+  "version": "1.0.0",
+  "base": "0.4.91",
+  "requires": [
+    "09-team-effort"
+  ],
+  "files": [
+    "crates/cccc-daemon/src/ops/actor_listing.rs",
+    "crates/cccc-daemon/src/ops/local_headless/mod.rs",
+    "crates/cccc-daemon/src/ops/local_headless/supervisor.rs",
+    "crates/cccc-daemon/src/ops/local_headless/team_assignment.rs",
+    "crates/cccc-daemon/src/ops/local_headless/team_effort.rs",
+    "crates/cccc-daemon/src/ops/local_headless/team_effort/ownership.rs",
+    "crates/cccc-daemon/src/ops/local_headless/team_effort/tests.rs",
+    "crates/cccc-daemon/src/ops/runtime_state.rs",
+    "crates/cccc-daemon/src/session_owner/backend.rs",
+    "crates/cccc-daemon/src/session_owner/facade.rs",
+    "crates/cccc-daemon/src/session_owner/protocol.rs",
+    "crates/cccc-web/src/routes/headless.rs",
+    "resources/mcp_tools.json",
+    "web/src/components/headless/LiveModelPicker.tsx",
+    "web/src/components/headless/ModelApproval.test.tsx",
+    "web/src/components/headless/ModelApproval.tsx",
+    "web/src/components/headless/liveModelCatalog.ts",
+    "web/src/pages/chat/ChatTab.tsx",
+    "web/src/pages/chat/useRuntimeDockActorModel.ts"
+  ],
+  "sha256": "7ecdf880d8abe81618384a6be97f023c9a0bb66ae53e81b73230435ac119af10"
+}

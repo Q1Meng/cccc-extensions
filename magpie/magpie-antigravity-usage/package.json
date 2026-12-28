@@ -1,0 +1,31 @@
+{
+  "name": "magpie-antigravity-usage",
+  "version": "1.1.0",
+  "description": "Read-only Antigravity subscription quota panel for Magpie gateway.",
+  "private": true,
+  "type": "module",
+  "main": "index.js",
+  "keywords": [
+    "magpie-page",
+    "magpie-plugin"
+  ],
+  "scripts": {
+    "refresh": "node refresh.js",
+    "test": "node --test test/usage.test.mjs"
+  },
+  "magpie": {
+    "page": {
+      "title": "反重力额度",
+      "file": "ui/index.html"
+    },
+    "panels": [
+      {
+        "slot": "usage",
+        "title": "反重力 · 原生订阅",
+        "file": "ui/index.html"
+      }
+    ],
+    "permissions": []
+  },
+  "license": "Apache-2.0"
+}

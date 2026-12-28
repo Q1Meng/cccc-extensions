@@ -1,0 +1,20 @@
+{
+  "name": "cccc-task-handoff",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency out-of-session per-task handoff compaction, atomic checkpointing, and fresh-session recovery plugin (CLI + MCP stdio server) for CCCC.",
+  "bin": {
+    "cccc-task-handoff": "./scripts/task-handoff.mjs",
+    "cccc-task-handoff-mcp": "./scripts/mcp-server.mjs"
+  },
+  "scripts": {
+    "handoff": "node scripts/task-handoff.mjs handoff",
+    "resume": "node scripts/task-handoff.mjs resume",
+    "status": "node scripts/task-handoff.mjs status",
+    "rebuild": "node scripts/task-handoff.mjs rebuild",
+    "mcp": "node scripts/mcp-server.mjs",
+    "test": "node --test tests/task-handoff.test.mjs tests/mcp-server.test.mjs"
+  },
+  "license": "Apache-2.0"
+}

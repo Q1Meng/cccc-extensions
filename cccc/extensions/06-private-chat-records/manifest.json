@@ -1,0 +1,24 @@
+{
+  "id": "06-private-chat-records",
+  "title": "私聊记录多选、截取与合并转发",
+  "version": "1.0.0",
+  "base": "0.4.91",
+  "requires": [
+    "05-codex-chat-replies"
+  ],
+  "files": [
+    "web/src/components/AppModals.relay.test.tsx",
+    "web/src/components/AppModals.tsx",
+    "web/src/components/MessageBubble.tsx",
+    "web/src/components/messageBubble/ChatRecordCard.tsx",
+    "web/src/components/modals/PrivateForward.tsx",
+    "web/src/components/modals/RelayMessageModal.tsx",
+    "web/src/i18n/locales/en/chat.json",
+    "web/src/i18n/locales/en/modals.json",
+    "web/src/i18n/locales/zh/chat.json",
+    "web/src/i18n/locales/zh/modals.json",
+    "web/src/utils/privateChatRecord.test.ts",
+    "web/src/utils/privateChatRecord.ts"
+  ],
+  "sha256": "656529d35f0fbf3bbf5ec1f9cdcc1d201dcd92c521f3d5cd989c31c35a9b183b"
+}

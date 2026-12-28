@@ -1,0 +1,1806 @@
+diff --git a/crates/cccc-daemon/src/ops/codex_voice_analyst/live_models.rs b/crates/cccc-daemon/src/ops/codex_voice_analyst/live_models.rs
+index ec68130..36c2fb1 100644
+--- a/crates/cccc-daemon/src/ops/codex_voice_analyst/live_models.rs
++++ b/crates/cccc-daemon/src/ops/codex_voice_analyst/live_models.rs
+@@ -112,6 +112,7 @@ async fn codex_models(
+     protocol: &ProtocolClient,
+     thread_id: &str,
+     selected: Option<&str>,
++    effort: Option<&str>,
+ ) -> io::Result<Value> {
+     let read = || {
+         protocol.request(
+@@ -137,7 +138,7 @@ async fn codex_models(
+     {
+         return unsupported(selected);
+     }
+-    let ids = magpie::models(selected).await?;
++    let models = magpie::models(selected, effort).await?;
+     if let Some(model) = selected {
+         if response["thread"]["status"]["type"] != "idle" {
+             return Err(io::Error::new(
+@@ -145,28 +146,46 @@ async fn codex_models(
+                 "Codex 正在工作，请稍后切换",
+             ));
+         }
+-        protocol
+-            .request(
+-                "thread/settings/update",
+-                json!({"threadId":thread_id,"model":model}),
+-                RPC_TIMEOUT,
+-            )
+-            .await?;
++        let mut params = json!({"threadId":thread_id,"model":model});
++        if let Some(level) = effort {
++            params["effort"] = json!(level);
++        }
++        protocol.request("thread/settings/update", params, RPC_TIMEOUT).await?;
+         response = read().await?;
+         if response["thread"]["modelProvider"] != provider || response["thread"]["model"] != model {
+             return Err(io::Error::other("Codex 尚未确认新模型，请刷新"));
+         }
++        if effort.is_some_and(|e| response["thread"]["reasoningEffort"] != e) {
++            return Err(io::Error::other("Codex 未确认所选思考强度，请刷新查看实际设置"));
++        }
+     }
+     Ok(magpie::catalog(
+-        &ids,
++        &models,
+         response["thread"]["model"].as_str().unwrap_or_default(),
+         "native",
++        response["thread"]["reasoningEffort"].as_str(),
+     ))
+ }
+ 
++pub(super) fn pi_level(effort: &str) -> &str {
++    if effort == "none" { "off" } else { effort }
++}
++
++// Pi's two highest levels are opt-in. A null map entry means disabled,
++// whereas an absent map has the built-in Pi levels through high.
++pub(super) fn pi_supports(model: &Value, effort: &str) -> bool {
++    let level = pi_level(effort);
++    if model["reasoning"] != true { return false; }
++    match model["thinkingLevelMap"].get(level) {
++        Some(value) => value.as_str().is_some_and(|v| v == effort || (level == "off" && v == "off")),
++        None => matches!(level, "off" | "minimal" | "low" | "medium" | "high"),
++    }
++}
++
+ async fn pi_models(
+     pi: &PiRpcClient,
+     selected: Option<&str>,
++    effort: Option<&str>,
+     marker: Option<&std::path::PathBuf>,
+ ) -> io::Result<Value> {
+     let mut state = pi.request("get_state", json!({}), RPC_TIMEOUT).await?;
+@@ -181,23 +200,23 @@ async fn pi_models(
+     {
+         return unsupported(selected);
+     }
+-    let ids = magpie::models(selected).await?;
+-    let mut catalog = ModelCatalog::default();
++    let choices = magpie::models(selected, effort).await?;
++    let mut loaded = Vec::new();
+     for attempt in 0..=12 {
+         let data = pi
+             .request("get_available_models", json!({}), RPC_TIMEOUT)
+             .await?;
+-        catalog.choices.clear();
+-        for model in data["models"].as_array().into_iter().flatten() {
+-            if model["provider"] == provider
+-                && model["baseUrl"].as_str().is_some_and(magpie::endpoint)
+-                && let Some(id) = model["id"].as_str()
+-                && ids.iter().any(|key| key == id)
+-            {
+-                catalog.insert(id, model["name"].as_str().unwrap_or(id));
+-            }
++        loaded.clear();
++        let pi_models: std::collections::HashMap<_,_> = data["models"].as_array().into_iter().flatten()
++            .filter(|m| m["provider"] == provider && m["baseUrl"].as_str().is_some_and(magpie::endpoint))
++            .filter_map(|m| Some((m["id"].as_str()?, m))).collect();
++        for choice in &choices {
++            let Some(model) = pi_models.get(choice.id.as_str()) else { continue };
++            let mut selected_model = choice.clone();
++            selected_model.efforts.retain(|e| pi_supports(model, e));
++            loaded.push(selected_model);
+         }
+-        if catalog.choices.len() == ids.len()
++        if loaded.len() == choices.len()
+             || attempt == 12
+             || state["isStreaming"] != false
+             || state["isCompacting"] != false
+@@ -216,7 +235,7 @@ async fn pi_models(
+         tokio::time::sleep(Duration::from_millis(125)).await;
+     }
+     if let Some(model) = selected {
+-        catalog.validate(model)?;
++        magpie::validate(&loaded, Some(model), effort)?;
+         if state["isStreaming"] != false
+             || state["isCompacting"] != false
+             || state["pendingMessageCount"] != 0
+@@ -235,18 +254,26 @@ async fn pi_models(
+             .await?;
+             state = pi.request("get_state", json!({}), RPC_TIMEOUT).await?;
+         }
++        if state["model"]["provider"] != provider || state["model"]["id"] != model {
++            return Err(io::Error::other("Pi 未确认目标模型，未设置思考强度，请刷新"));
++        }
++        if let Some(level) = effort.map(pi_level)
++            && state["thinkingLevel"] != level
++        {
++            pi.request("set_thinking_level", json!({"level":level}), RPC_TIMEOUT).await?;
++            state = pi.request("get_state", json!({}), RPC_TIMEOUT).await?;
++            if state["thinkingLevel"] != level {
++                return Err(io::Error::other("Pi 未确认所选思考强度，请刷新查看实际设置"));
++            }
++        }
+     }
+     let current = state["model"]["id"].as_str().unwrap_or_default();
+     if state["model"]["provider"] != provider || selected.is_some_and(|m| m != current) {
+         return Err(io::Error::other("Pi 尚未确认新模型，请刷新"));
+     }
+-    let loaded: Vec<_> = ids
+-        .iter()
+-        .filter(|id| catalog.contains(id))
+-        .cloned()
+-        .collect();
+-    let mut result = magpie::catalog(&loaded, current, "native");
+-    result["missing"] = json!(ids.len() - loaded.len());
++    let current_effort = state["thinkingLevel"].as_str().map(|v| if v=="off" {"none"} else {v});
++    let mut result = magpie::catalog(&loaded, current, "native", current_effort);
++    result["missing"] = json!(choices.len() - loaded.len());
+     Ok(result)
+ }
+ 
+@@ -258,15 +285,16 @@ impl AnalystSession {
+         ) || matches!(&self.protocol,ManagedProtocol::Acp(_) if self.runtime == ActorRuntime::Antigravity)
+     }
+ 
+-    pub(crate) async fn live_models(&self, selected: Option<&str>) -> io::Result<Value> {
++    pub(crate) async fn live_models(&self, selected: Option<&str>, effort: Option<&str>) -> io::Result<Value> {
+         let catalog = match &self.protocol {
+             ManagedProtocol::Codex(protocol) => {
+-                return codex_models(protocol, &self.thread_id, selected).await;
++                return codex_models(protocol, &self.thread_id, selected, effort).await;
+             }
+             ManagedProtocol::Pi(pi) => {
+                 return pi_models(
+                     pi,
+                     selected,
++                    effort,
+                     self.cleanup_paths
+                         .iter()
+                         .find(|p| p.ends_with("magpie.refresh")),
+@@ -274,6 +302,9 @@ impl AnalystSession {
+                 .await;
+             }
+             ManagedProtocol::Acp(acp) if self.runtime == ActorRuntime::Antigravity => {
++                if effort.is_some() {
++                    return Err(io::Error::other("请使用反重力会话提供的模型变体"));
++                }
+                 let snapshot = || {
+                     acp.model_catalog
+                         .lock()
+diff --git a/crates/cccc-daemon/src/ops/codex_voice_analyst/tests/unit.rs b/crates/cccc-daemon/src/ops/codex_voice_analyst/tests/unit.rs
+index 5e1736d..04e4a4a 100644
+--- a/crates/cccc-daemon/src/ops/codex_voice_analyst/tests/unit.rs
++++ b/crates/cccc-daemon/src/ops/codex_voice_analyst/tests/unit.rs
+@@ -405,3 +405,15 @@ fn app_server_endpoint_must_be_an_ip_loopback_websocket() {
+     assert!(process::validate_loopback_endpoint("ws://localhost:43123").is_err());
+     assert_eq!(ElicitationAction::Decline.as_str(), "decline");
+ }
++#[test]
++fn magpie_pi_off_and_upper_levels_are_model_specific() {
++    use super::super::live_models::{pi_level, pi_supports};
++    let model = serde_json::json!({"reasoning":true,"thinkingLevelMap":{"off":"none","low":null,"max":"max"}});
++    assert_eq!(pi_level("none"), "off");
++    assert!(pi_supports(&model, "none"));
++    assert!(pi_supports(&model, "max"));
++    assert!(!pi_supports(&model, "xhigh"));
++    assert!(!pi_supports(&model, "low"));
++    assert!(!pi_supports(&serde_json::json!({"reasoning":false}), "high"));
++}
++
+diff --git a/crates/cccc-daemon/src/ops/local_headless/supervisor.rs b/crates/cccc-daemon/src/ops/local_headless/supervisor.rs
+index c0daa8f..813c27d 100644
+--- a/crates/cccc-daemon/src/ops/local_headless/supervisor.rs
++++ b/crates/cccc-daemon/src/ops/local_headless/supervisor.rs
+@@ -1405,6 +1405,7 @@ pub(crate) fn model_control(
+     actor: &str,
+     generation: &str,
+     model: Option<&str>,
++    effort: Option<&str>,
+ ) -> io::Result<serde_json::Value> {
+     if let Some(result) = crate::session_owner::control(
+         group,
+@@ -1412,6 +1413,7 @@ pub(crate) fn model_control(
+         Some(generation),
+         crate::session_owner::Control::ModelControl {
+             model: model.map(str::to_owned),
++            effort: effort.map(str::to_owned),
+         },
+     )? {
+         return Ok(result);
+@@ -1422,7 +1424,7 @@ pub(crate) fn model_control(
+             && cccc_runtime::status(group, actor)
+                 .is_ok_and(|s| s.running && s.started_at == generation)
+         {
+-            return super::block_on_managed(route.control(model));
++            return super::block_on_managed(route.control(model, effort));
+         }
+         return Err(io::Error::new(
+             io::ErrorKind::NotConnected,
+@@ -1454,9 +1456,9 @@ pub(crate) fn model_control(
+         ));
+     }
+     if let Some(route) = route {
+-        return super::block_on_managed(route.control(model));
++        return super::block_on_managed(route.control(model, effort));
+     }
+-    super::block_on_managed(item.managed.live_models(model))
++    super::block_on_managed(item.managed.live_models(model, effort))
+ }
+ 
+ pub(crate) fn respond_interaction(
+diff --git a/crates/cccc-daemon/src/ops/magpie.rs b/crates/cccc-daemon/src/ops/magpie.rs
+index a3f8d30..8de78d5 100644
+--- a/crates/cccc-daemon/src/ops/magpie.rs
++++ b/crates/cccc-daemon/src/ops/magpie.rs
+@@ -45,7 +45,76 @@ fn client() -> io::Result<reqwest::Client> {
+         .map_err(|_| io::Error::other("无法连接本机 Magpie"))
+ }
+ 
+-pub(crate) async fn models(selected: Option<&str>) -> io::Result<Vec<String>> {
++// Allow-list the public fields used by the picker. Provider-specific headers
++// and connection details are never forwarded to the UI.
++#[derive(serde::Serialize, Clone, Debug)]
++pub(crate) struct Model {
++    pub id: String,
++    name: String,
++    provider: String,
++    provider_name: String,
++    pub efforts: Vec<String>,
++    context: Option<u64>,
++    vision: bool,
++    free: bool,
++}
++
++fn text(value: &Value) -> Option<&str> {
++    value.as_str().map(str::trim).filter(|s| {
++        !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
++    })
++}
++
++fn parse_models(body: &Value) -> Vec<Model> {
++    let mut models = Vec::new();
++    let mut seen = std::collections::HashSet::new();
++    for row in body["data"].as_array().into_iter().flatten() {
++        let Some(id) = text(&row["id"]) else { continue };
++        if id == DEFAULT || !seen.insert(id) { continue; }
++        // In auto/ and group/ rows owned_by can be a backing provider.
++        let (provider, local) = id.split_once('/').unwrap_or_else(||
++            (text(&row["owned_by"]).unwrap_or("magpie"), id));
++        let name = text(&row["display_name"]).or_else(|| text(&row["name"])).unwrap_or(local);
++        let label = text(&row["magpie_label"])
++            .and_then(|s| s.rsplit_once(" · "))
++            .map(|(_, p)| p.trim())
++            .filter(|s| !s.is_empty()).unwrap_or(provider);
++        let mut efforts: Vec<String> = Vec::new();
++        if row["reasoning"] != false {
++            let levels = row["supported_reasoning_levels"].as_array()
++                .or_else(|| row["reasoning_levels"].as_array());
++            for level in levels.into_iter().flatten() {
++                let Some(raw) = text(level).or_else(|| text(&level["effort"])) else { continue };
++                let value = if raw == "off" { "none" } else { raw };
++                if value.len() <= 32 && value.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
++                    && !efforts.iter().any(|s| s == value) {
++                    efforts.push(value.to_owned());
++                }
++            }
++        }
++        models.push(Model {
++            id: id.into(), name: name.into(), provider: provider.into(), provider_name: label.into(), efforts,
++            context: ["context_window", "context_length", "max_input_tokens"].iter().find_map(|k|row[*k].as_u64()),
++            vision: row["modalities"]["input"].as_array().is_some_and(|items| items.iter().any(|v| v=="image")),
++            free: row["free"] == true,
++        });
++    }
++    models
++}
++
++pub(crate) fn validate(models: &[Model], selected: Option<&str>, effort: Option<&str>) -> io::Result<()> {
++    let Some(id) = selected else {
++        return if effort.is_none() { Ok(()) } else { Err(io::Error::other("请先选择具体模型")) };
++    };
++    let model = models.iter().find(|m|m.id == id)
++        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "模型已不在 Magpie 目录，请刷新"))?;
++    if effort.is_some_and(|e| !model.efforts.iter().any(|level| level == e)) {
++        return Err(io::Error::new(io::ErrorKind::InvalidInput, "所选模型或运行时不支持此思考强度，请刷新"));
++    }
++    Ok(())
++}
++
++pub(crate) async fn models(selected: Option<&str>, effort: Option<&str>) -> io::Result<Vec<Model>> {
+     let failed = |_| io::Error::other("无法读取本机 Magpie 的模型目录，请检查网关后刷新");
+     let body = client()?
+         .get(format!("{BASE}/v1/models"))
+@@ -57,33 +126,22 @@ pub(crate) async fn models(selected: Option<&str>) -> io::Result<Vec<String>> {
+         .json::<Value>()
+         .await
+         .map_err(failed)?;
+-    let mut ids = vec![];
+-    for row in body["data"].as_array().into_iter().flatten() {
+-        if let Some(id) = row["id"].as_str()
+-            && !id.is_empty()
+-            && id.len() <= 512
+-            && !id.chars().any(char::is_control)
+-            && !ids.iter().any(|v| v == id)
+-            && id != DEFAULT
+-        {
+-            ids.push(id.to_owned());
+-        }
+-    }
+-    if ids.is_empty() {
++    let models = parse_models(&body);
++    if models.is_empty() {
+         return Err(io::Error::other("Magpie 没有返回可用模型"));
+     }
+-    if selected.is_some_and(|m| !ids.iter().any(|id| id == m)) {
+-        return Err(io::Error::new(
+-            io::ErrorKind::InvalidInput,
+-            "模型已不在 Magpie 目录，请刷新",
+-        ));
+-    }
+-    Ok(ids)
++    validate(&models, selected, effort)?;
++    Ok(models)
++}
++
++pub(crate) fn catalog(models: &[Model], current: &str, mode: &str, effort: Option<&str>) -> Value {
++    json!({"source":"Magpie","mode":mode,"endpoint":BASE,"current":current,"effort":effort,"models":models})
+ }
+ 
+-pub(crate) fn catalog(ids: &[String], current: &str, mode: &str) -> Value {
+-    let models: Vec<_> = ids.iter().map(|id| json!({"id":id,"name":id})).collect();
+-    json!({"source":"Magpie","mode":mode,"endpoint":BASE,"current":current,"models":models})
++#[derive(Default)]
++struct Choice {
++    model: Option<String>,
++    effort: Option<String>,
+ }
+ 
+ // A request holds the read lock to the end of its response stream. A change
+@@ -93,11 +151,11 @@ struct Listener {
+     origin: String,
+     prefix: String,
+     client: reqwest::Client,
+-    model: Arc<RwLock<Option<String>>>,
++    model: Arc<RwLock<Choice>>,
+ }
+ 
+ pub(crate) struct Route {
+-    model: Arc<RwLock<Option<String>>>,
++    model: Arc<RwLock<Choice>>,
+     default: Option<String>,
+     task: tokio::task::JoinHandle<()>,
+ }
+@@ -107,24 +165,27 @@ impl Drop for Route {
+     }
+ }
+ impl Route {
+-    pub(crate) async fn control(&self, selected: Option<&str>) -> io::Result<Value> {
++    pub(crate) async fn control(&self, selected: Option<&str>, effort: Option<&str>) -> io::Result<Value> {
+         if self.task.is_finished() {
+             return Err(io::Error::other("本机模型转发已停止，请重启该成员"));
+         }
+-        let ids = models(selected.filter(|v| *v != DEFAULT)).await?;
++        let choices = models(selected.filter(|v| *v != DEFAULT), effort).await?;
+         let initial = self
+             .default
+             .as_deref()
+-            .filter(|m| ids.iter().any(|id| id == m))
++            .filter(|m| choices.iter().any(|item| item.id == *m))
+             .unwrap_or(DEFAULT);
+         if let Some(model) = selected {
+             let mut value = self.model.try_write().map_err(|_| {
+                 io::Error::new(io::ErrorKind::WouldBlock, "成员正在请求模型，请稍后重试")
+             })?;
+-            *value = (model != DEFAULT && model != initial).then(|| model.to_owned());
++            *value = Choice {
++                model: (model != DEFAULT && (model != initial || effort.is_some())).then(|| model.to_owned()),
++                effort: effort.map(str::to_owned),
++            };
+         }
+         let value = self.model.read().await;
+-        let mut result = catalog(&ids, value.as_deref().unwrap_or(initial), "gateway");
++        let mut result = catalog(&choices, value.model.as_deref().unwrap_or(initial), "gateway", value.effort.as_deref());
+         if initial == DEFAULT {
+             result["default"] = json!(DEFAULT);
+         }
+@@ -233,7 +294,7 @@ fn start(origin: &str, default: Option<String>) -> io::Result<(String, Route)> {
+     local.set_nonblocking(true)?;
+     let prefix = format!("/{}", uuid::Uuid::new_v4().simple());
+     let base = format!("http://{}{prefix}", local.local_addr()?);
+-    let model = Arc::new(RwLock::new(None));
++    let model = Arc::new(RwLock::new(Choice::default()));
+     let state = Listener {
+         origin: origin.into(),
+         prefix,
+@@ -257,6 +318,39 @@ fn start(origin: &str, default: Option<String>) -> io::Result<(String, Route)> {
+     ))
+ }
+ 
++// Encode the intensity in the protocol of the incoming request. Never modify
++// another actor, a shared Magpie profile, or a token-counting request.
++fn set_effort(api: &str, doc: &mut Value, effort: &str) -> Result<(), StatusCode> {
++    match api {
++        "chat/completions" => {
++            doc["reasoning_effort"] = json!(effort);
++            if let Some(reasoning) = doc.get_mut("reasoning").and_then(Value::as_object_mut) {
++                reasoning.remove("effort");
++            }
++        }
++        "responses" => {
++            if doc["reasoning"].is_null() { doc["reasoning"] = json!({}); }
++            if !doc["reasoning"].is_object() { return Err(StatusCode::BAD_REQUEST); }
++            doc["reasoning"]["effort"] = json!(effort);
++        }
++        "messages" => {
++            if effort == "none" {
++                doc["thinking"] = json!({"type":"disabled"});
++                if let Some(config) = doc.get_mut("output_config").and_then(Value::as_object_mut) {
++                    config.remove("effort");
++                }
++            } else {
++                doc["thinking"] = json!({"type":"adaptive"});
++                if doc["output_config"].is_null() { doc["output_config"] = json!({}); }
++                if !doc["output_config"].is_object() { return Err(StatusCode::BAD_REQUEST); }
++                doc["output_config"]["effort"] = json!(effort);
++            }
++        }
++        _ => {}
++    }
++    Ok(())
++}
++
+ async fn relay(State(state): State<Listener>, req: Request) -> Result<Response, StatusCode> {
+     let (mut parts, body) = req.into_parts();
+     if parts.headers.contains_key(header::ORIGIN) || parts.headers.contains_key(header::UPGRADE) {
+@@ -295,13 +389,16 @@ async fn relay(State(state): State<Listener>, req: Request) -> Result<Response,
+     let mut bytes = to_bytes(body, 64 * 1024 * 1024)
+         .await
+         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+-    if post && let Some(model) = lease.as_ref() {
++    if post && let Some(model) = lease.model.as_deref() {
+         if parts.headers.contains_key(header::CONTENT_ENCODING) {
+             return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+         }
+         let mut doc: Value = serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+         let fields = doc.as_object_mut().ok_or(StatusCode::BAD_REQUEST)?;
+         fields.insert("model".into(), json!(model));
++        if let Some(effort) = lease.effort.as_deref() {
++            set_effort(api, &mut doc, effort)?;
++        }
+         bytes = serde_json::to_vec(&doc)
+             .map_err(|_| StatusCode::BAD_REQUEST)?
+             .into();
+@@ -351,6 +448,41 @@ mod tests {
+     use super::*;
+     use axum::{Json, routing::post};
+ 
++    #[test]
++    fn gateway_catalog_keeps_routes_labels_and_per_model_choices() {
++        let result = parse_models(&json!({"data":[
++            {"id":"auto/same","owned_by":"workbuddy","display_name":"Same","magpie_label":"Same · routing group","supported_reasoning_levels":[{"effort":"high"}]},
++            {"id":"workbuddy/same","display_name":"Same","magpie_label":"Same · WorkBuddy","reasoning_levels":["none","high","max","high"],"secret_metadata":"never expose"},
++            {"id":"other/same","reasoning":false,"reasoning_levels":["high"]},
++            {"id":"workbuddy/same"},{"id":"@agent-default"},{"id":""}
++        ]}));
++        assert_eq!(result.len(), 3);
++        assert_eq!(result[0].provider, "auto");
++        assert_eq!(result[1].provider_name, "WorkBuddy");
++        assert_eq!(result[1].efforts, ["none","high","max"]);
++        assert!(result[2].efforts.is_empty());
++        assert!(validate(&result, Some("auto/same"), Some("max")).is_err());
++        assert!(validate(&result, Some("workbuddy/same"), Some("max")).is_ok());
++        assert!(validate(&result, Some("other/same"), Some("high")).is_err());
++        assert!(validate(&result, Some("unknown/same"), None).is_err());
++        assert!(!catalog(&result, "workbuddy/same", "native", Some("max")).to_string().contains("never expose"));
++    }
++
++    #[test]
++    fn effort_protocols_keep_unrelated_fields() {
++        let mut r = json!({"reasoning":{"summary":"auto","effort":"low"}});
++        set_effort("responses", &mut r, "max").unwrap();
++        assert_eq!(r, json!({"reasoning":{"summary":"auto","effort":"max"}}));
++        let mut a = json!({"output_config":{"format":"json"}});
++        set_effort("messages", &mut a, "high").unwrap();
++        assert_eq!(a["output_config"]["effort"], "high");
++        set_effort("messages", &mut a, "none").unwrap();
++        assert_eq!(a, json!({"output_config":{"format":"json"},"thinking":{"type":"disabled"}}));
++        let mut count = json!({});
++        set_effort("messages/count_tokens", &mut count, "high").unwrap();
++        assert_eq!(count, json!({}));
++    }
++
+     #[test]
+     fn local_only() {
+         assert!(endpoint("http://127.0.0.1:3425/v1"));
+@@ -385,8 +517,8 @@ mod tests {
+         let (two, _second) = start(&upstream, None).unwrap();
+         let http = client().unwrap();
+         let body = json!({"model":"initial","stream":true,"messages":[{"role":"user","content":"sample"}]});
+-        for target in ["provider-a/next", "provider-b/next"] {
+-            *first.model.write().await = Some(target.to_owned());
++        for (target, effort) in [("provider-a/next",Some("max")), ("provider-b/next", None)] {
++            *first.model.write().await = Choice {model: Some(target.to_owned()), effort: effort.map(str::to_owned)};
+             for (root, model) in [(&one, target), (&two, "initial")] {
+                 let response = http
+                     .post(format!("{root}/v1/chat/completions"))
+@@ -400,6 +532,9 @@ mod tests {
+                 );
+                 let mut expected = body.clone();
+                 expected["model"] = json!(model);
++                if model == target && let Some(level) = effort {
++                    expected["reasoning_effort"] = json!(level);
++                }
+                 assert_eq!(
+                     response.text().await.unwrap(),
+                     format!("data: {expected}\n\ndata: [DONE]\n\n")
+diff --git a/crates/cccc-daemon/src/ops/runtime_state.rs b/crates/cccc-daemon/src/ops/runtime_state.rs
+index a83e8d6..dbf11c6 100644
+--- a/crates/cccc-daemon/src/ops/runtime_state.rs
++++ b/crates/cccc-daemon/src/ops/runtime_state.rs
+@@ -162,13 +162,24 @@ fn control(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
+             } else {
+                 None
+             };
++            let effort = match request.args.get("effort") {
++                None | Some(Value::Null) => None,
++                Some(Value::String(s)) if model.is_some() && !s.is_empty() && s.len() <= 32 => Some(s.as_str()),
++                _ => return Err(OpError::new("invalid_args", "Invalid reasoning effort")),
++            };
+             let mut catalog = super::local_headless::model_control(
+                 &group.group_id,
+                 &actor_id,
+                 &generation,
+                 model.as_deref(),
++                effort,
+             )
+             .map_err(OpError::io)?;
++            if let Some(expected) = effort
++                && catalog["effort"].as_str() != Some(expected)
++            {
++                return Err(OpError::new("not_confirmed", "运行时未确认所选思考强度，请刷新或重启此成员"));
++            }
+             if catalog.get("source").is_none() && catalog["models"].is_array() {
+                 catalog["source"] = json!(if actor(&group, &actor_id)?.runtime
+                     == cccc_contracts::ActorRuntime::Antigravity
+diff --git a/crates/cccc-daemon/src/session_owner/backend.rs b/crates/cccc-daemon/src/session_owner/backend.rs
+index 00aaeb2..413abc4 100644
+--- a/crates/cccc-daemon/src/session_owner/backend.rs
++++ b/crates/cccc-daemon/src/session_owner/backend.rs
+@@ -885,11 +885,12 @@ impl Backend {
+                 .map_err(io_failure)?;
+                 Ok(Value::Null)
+             }
+-            Mutation::ModelControl { actor, model } => local_headless::model_control(
++            Mutation::ModelControl { actor, model, effort } => local_headless::model_control(
+                 &actor.group_id,
+                 &actor.actor_id,
+                 generation(&actor)?,
+                 model.as_deref(),
++                effort.as_deref(),
+             )
+             .map_err(io_failure),
+             Mutation::CancelTurn { actor } => {
+diff --git a/crates/cccc-daemon/src/session_owner/facade.rs b/crates/cccc-daemon/src/session_owner/facade.rs
+index 3349637..10588f2 100644
+--- a/crates/cccc-daemon/src/session_owner/facade.rs
++++ b/crates/cccc-daemon/src/session_owner/facade.rs
+@@ -300,9 +300,10 @@ pub(crate) fn control(
+             request_id,
+             reply,
+         },
+-        Control::ModelControl { model } => Mutation::ModelControl {
++        Control::ModelControl { model, effort } => Mutation::ModelControl {
+             actor: identity.clone(),
+             model,
++            effort,
+         },
+         Control::CancelTurn => Mutation::CancelTurn {
+             actor: identity.clone(),
+@@ -334,6 +335,7 @@ pub(crate) enum Control {
+     },
+     ModelControl {
+         model: Option<String>,
++        effort: Option<String>,
+     },
+     CancelTurn,
+     EnsureViewer,
+diff --git a/crates/cccc-daemon/src/session_owner/protocol.rs b/crates/cccc-daemon/src/session_owner/protocol.rs
+index 2737192..33c68fd 100644
+--- a/crates/cccc-daemon/src/session_owner/protocol.rs
++++ b/crates/cccc-daemon/src/session_owner/protocol.rs
+@@ -157,6 +157,8 @@ pub(super) enum Mutation {
+     ModelControl {
+         actor: ActorRef,
+         model: Option<String>,
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        effort: Option<String>,
+     },
+     CancelTurn {
+         actor: ActorRef,
+diff --git a/web/src/components/headless/LiveModelMenu.tsx b/web/src/components/headless/LiveModelMenu.tsx
+new file mode 100644
+index 0000000..cf48d00
+--- /dev/null
++++ b/web/src/components/headless/LiveModelMenu.tsx
+@@ -0,0 +1,248 @@
++import { useState } from "react";
++import { Check, ChevronDown, Image as ImageIcon, Network } from "lucide-react";
++import {
++  Command,
++  CommandEmpty,
++  CommandGroup,
++  CommandInput,
++  CommandItem,
++  CommandList,
++} from "../ui/command";
++import { Popover, PopoverContent, PopoverTrigger } from "../ui/popover";
++import { buckets, matchesModel, type ModelOption } from "./liveModelCatalog";
++
++interface MenuProps {
++  zh: boolean;
++  options: ModelOption[];
++  picked?: ModelOption;
++  target: string;
++  fallback: string;
++  title: string;
++  disabled: boolean;
++  onPick: (model: ModelOption) => void;
++}
++
++export function LiveModelMenu({
++  zh,
++  options,
++  picked,
++  target,
++  fallback,
++  title,
++  disabled,
++  onPick,
++}: MenuProps) {
++  const [open, setOpen] = useState(false);
++  const [query, setQuery] = useState("");
++  const [line, setLine] = useState("");
++  const [family, setFamily] = useState("");
++  const lines = buckets(options, (m) => m.line);
++  const active = lines.some(([id]) => id === line) ? line : (picked?.line ?? lines[0]?.[0]);
++  const searching = !!query.trim();
++  const scope = options.filter((m) => m.line === active);
++  const families = !searching && scope.length > 6;
++  const choices = buckets(scope, (m) => m.family);
++  const shown = searching
++    ? options.filter((m) => matchesModel(m, query))
++    : scope
++        .filter((m) => !family || m.family === family)
++        .sort((a, b) => Number(b.id === picked?.id) - Number(a.id === picked?.id));
++  const sections = buckets(shown, (m) => (searching ? m.line : families ? m.family : m.line));
++  const priority = (id: string) =>
++    id === "@default"
++      ? -1
++      : id === "workbuddy"
++        ? 0
++        : id === "qwenwork"
++          ? 1
++          : id === "auto" || id === "group"
++            ? 3
++            : 2;
++  const sources = buckets(
++    lines.sort(([a], [b]) => priority(a) - priority(b)),
++    ([, models]) => models[0].category,
++  );
++  const placeholder = zh ? "搜索全部线路、模型名或 ID" : "Search all providers, models or IDs";
++  return (
++    <Popover
++      open={open && !disabled}
++      onOpenChange={(value) => {
++        setQuery("");
++        setFamily("");
++        setLine(picked?.line || lines[0]?.[0] || "");
++        setOpen(value);
++      }}
++    >
++      <PopoverTrigger asChild>
++        <button
++          type="button"
++          disabled={disabled}
++          aria-label={title}
++          title={picked ? picked.lineName + " · " + target : fallback}
++          className="glass-input flex min-h-9 min-w-0 flex-1 items-center gap-2 rounded-lg border px-2.5 py-1 text-left text-sm text-[var(--color-text-primary)] disabled:opacity-60"
++        >
++          {picked && (
++            <span className="max-w-[43%] shrink-0 truncate text-xs text-[var(--color-text-secondary)]">
++              {picked.lineName}
++            </span>
++          )}
++          {picked && <span className="shrink-0 text-[var(--color-text-muted)]">/</span>}
++          <span className="min-w-0 flex-1 truncate font-medium">{picked?.name || fallback}</span>
++          <ChevronDown size={14} className="shrink-0 opacity-70" />
++        </button>
++      </PopoverTrigger>
++      <PopoverContent
++        align="start"
++        collisionPadding={10}
++        aria-label={title}
++        className="w-[min(36rem,calc(100vw-20px))] p-0"
++        style={{ overflow: "hidden" }}
++      >
++        <Command shouldFilter={false} loop label={title}>
++          <CommandInput
++            aria-label={placeholder}
++            placeholder={placeholder}
++            value={query}
++            onValueChange={setQuery}
++          />
++          <div
++            className="flex min-h-0"
++            style={{
++              height:
++                "min(22rem, 56dvh, calc(var(--radix-popover-content-available-height) - 4rem))",
++            }}
++          >
++            <div
++              aria-label={zh ? "模型来源" : "Providers"}
++              className="scrollbar-subtle w-[clamp(8.5rem,32%,12rem)] shrink-0 overflow-y-auto border-r border-[var(--glass-border-subtle)] bg-[var(--glass-tab-bg)] p-1.5"
++            >
++              {sources.map(([category, rows]) => (
++                <div key={category} className="mb-1">
++                  <div className="px-2 pb-1 pt-1.5 text-[11px] font-medium text-[var(--color-text-muted)]">
++                    {category}
++                  </div>
++                  {rows.map(([id, models]) => {
++                    const selected = !searching && active === id;
++                    const name = models[0].lineName;
++                    return (
++                      <button
++                        type="button"
++                        key={id}
++                        aria-pressed={selected}
++                        title={name + " · " + id}
++                        aria-label={name}
++                        onClick={() => {
++                          setLine(id);
++                          setQuery("");
++                          setFamily("");
++                        }}
++                        className={
++                          "flex w-full items-center gap-1 rounded-lg px-1.5 py-1.5 text-left text-xs hover:bg-[var(--glass-tab-bg-hover)] " +
++                          (selected
++                            ? "bg-[var(--glass-tab-bg-hover)] font-semibold text-[var(--color-text-primary)]"
++                            : "text-[var(--color-text-secondary)]")
++                        }
++                      >
++                        {id === picked?.line && (
++                          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
++                        )}
++                        <span className="flex-1 truncate">{name}</span>
++                        <span className="text-[11px] font-normal tabular-nums opacity-70">
++                          {models.length}
++                        </span>
++                      </button>
++                    );
++                  })}
++                </div>
++              ))}
++            </div>
++            <div className="flex min-w-0 flex-1 flex-col">
++              {families && choices.length > 1 && (
++                <div className="flex items-center gap-2 border-b border-[var(--glass-border-subtle)] px-3 py-1.5 text-xs">
++                  <span className="truncate font-medium">{scope[0].lineName}</span>
++                  <select
++                    aria-label={zh ? "模型系列" : "Model family"}
++                    value={family}
++                    onKeyDown={(e) => e.stopPropagation()}
++                    onChange={(e) => setFamily(e.target.value)}
++                    className="glass-input ml-auto min-w-0 cursor-pointer rounded-md border px-1.5 py-1"
++                  >
++                    <option value="">
++                      {zh ? "全部系列" : "All families"} · {scope.length}
++                    </option>
++                    {choices.map(([key, items]) => (
++                      <option key={key} value={key}>
++                        {key} · {items.length}
++                      </option>
++                    ))}
++                  </select>
++                </div>
++              )}
++              <CommandList
++                key={searching ? query : active + "/" + family}
++                className="min-h-0 min-w-0 flex-1 !max-h-full"
++              >
++                <CommandEmpty>
++                  {zh ? "没有匹配的模型，试试其他关键词" : "No models found."}
++                </CommandEmpty>
++                {sections.map(([key, models]) => (
++                  <CommandGroup
++                    key={key}
++                    heading={families ? key : models[0].lineName + " · " + models.length}
++                  >
++                    {models.map((m) => (
++                      <CommandItem
++                        key={m.id}
++                        value={m.id}
++                        data-model-id={m.id}
++                        onSelect={() => {
++                          onPick(m);
++                          setOpen(false);
++                        }}
++                        title={m.id}
++                        className="!cursor-pointer gap-2 !rounded-lg !px-2.5"
++                      >
++                        <span className="min-w-0 flex-1">
++                          <span className="flex min-w-0 items-center gap-1.5">
++                            <span className="truncate font-medium">{m.name}</span>
++                            {m.vision && (
++                              <ImageIcon
++                                size={13}
++                                aria-label={zh ? "支持图片" : "Vision"}
++                                className="shrink-0 opacity-55"
++                              />
++                            )}
++                            {m.free && (
++                              <span className="text-[10px] text-emerald-600">
++                                {zh ? "免费" : "Free"}
++                              </span>
++                            )}
++                          </span>
++                          {m.line !== "@default" && (
++                            <span className="block truncate text-[11px] text-[var(--color-text-muted)]">
++                              {m.id === picked?.id ? target : m.id}
++                            </span>
++                          )}
++                        </span>
++                        {m.context ? (
++                          <span className="hidden text-[11px] tabular-nums text-[var(--color-text-muted)] sm:inline">
++                            {Math.round(m.context / 1000)}k
++                          </span>
++                        ) : null}
++                        {m.id === picked?.id ? (
++                          <Check size={15} className="shrink-0 text-emerald-500" />
++                        ) : m.line === "auto" || m.line === "group" ? (
++                          <Network size={14} className="shrink-0 opacity-50" />
++                        ) : null}
++                      </CommandItem>
++                    ))}
++                  </CommandGroup>
++                ))}
++              </CommandList>
++            </div>
++          </div>
++        </Command>
++      </PopoverContent>
++    </Popover>
++  );
++}
+diff --git a/web/src/components/headless/LiveModelPicker.test.tsx b/web/src/components/headless/LiveModelPicker.test.tsx
+index b86e62e..d8710a5 100644
+--- a/web/src/components/headless/LiveModelPicker.test.tsx
++++ b/web/src/components/headless/LiveModelPicker.test.tsx
+@@ -1,51 +1,223 @@
+-// @vitest-environment happy-dom
+-import { act } from "react";
+-import { createRoot } from "react-dom/client";
+-import { expect, it, vi } from "vite-plus/test";
+-import { LiveModelPicker } from "./LiveModelPicker";
+-
+-const rpc = vi.hoisted(() => vi.fn());
+-vi.mock("../../services/api/base", () => ({ apiJson: rpc }));
+-vi.mock("react-i18next", () => ({ useTranslation: () => ({ i18n:{language:"zh-CN"} }) }));
+-
+-it.each(["pi", "codex", "deepseek", "custom", "antigravity"] as const)("switches the running %s member from its edit form and updates the compact panel", async runtime => {
+-  Object.assign(globalThis, {IS_REACT_ACT_ENVIRONMENT:true});
+-  const host=document.createElement("div");
+-  document.body.append(host);
+-  const root=createRoot(host);
+-  const ids=runtime !== "antigravity" ? ["workbuddy/glm-5.3-flash","gpt/gpt-6.3-astra"] : ["gemini-4-neon-high","claude-sonnet-5-5-medium"];
+-  const models=ids.map(id=>({id,name:id}));
+-  const writes:unknown[]=[];
+-  rpc.mockImplementation(async (url:string, init?:RequestInit) => {
+-    expect(url).toBe("/api/v1/groups/group/actors/demo/headless/control");
+-    if(!init) return {ok:true,result:{state:{running:true,runtime,generation:"active",model_control:true}}};
+-    const req=JSON.parse(String(init.body));
+-    if(req.action==="set_model") writes.push(req);
+-    return {ok:true,result:{source:runtime==="antigravity"?"Antigravity":"Magpie",mode:["deepseek","custom"].includes(runtime)?"gateway":"native",current:req.model??ids[0],models}};
+-  });
+-  const props={groupId:"group",actorId:"demo",running:true,runtime};
+-  try {
+-    await act(async()=>root.render(<><LiveModelPicker {...props} /><LiveModelPicker {...props} compact /></>));
+-    const [edit,view]=Array.from(host.querySelectorAll("select"));
+-    expect(edit.value).toBe(ids[0]);
+-    expect(host.textContent).toContain(runtime==="antigravity"?"Antigravity":"Magpie");
+-    await act(async()=>{edit.value=ids[1];edit.dispatchEvent(new Event("change",{bubbles:true}));});
+-    expect(writes).toHaveLength(0);
+-    await act(async()=>host.querySelectorAll("button")[1].click());
+-    expect(writes).toEqual([{action:"set_model",generation:"active",model:ids[1]}]);
+-    expect([edit.value,view.value]).toEqual([ids[1],ids[1]]);
+-    expect(host.textContent).toContain("已切换");
+-  } finally {await act(async()=>root.unmount());host.remove();}
+-});
+-
+-it("hides the picker when there is no live adapter for this member",async()=>{
+-  Object.assign(globalThis, {IS_REACT_ACT_ENVIRONMENT:true});
+-  const host=document.createElement("div");
+-  const root=createRoot(host);
+-  rpc.mockClear().mockResolvedValue({ok:true,result:{state:{running:true,runtime:"custom",generation:"active",model_control:false}}});
+-  try {
+-    await act(async()=>root.render(<LiveModelPicker groupId="group" actorId="local" running runtime="custom"/>));
+-    expect(host.querySelector("select")).toBeNull();
+-    expect(rpc).toHaveBeenCalledTimes(1);
+-  } finally {await act(async()=>root.unmount());}
+-});
++// @vitest-environment happy-dom
++import { act } from "react";
++import { createRoot } from "react-dom/client";
++import { expect, it, vi } from "vite-plus/test";
++import { LiveModelPicker } from "./LiveModelPicker";
++import { modelOptions, matchesModel, findModel, selectedLevel } from "./liveModelCatalog";
++
++const rpc = vi.hoisted(() => vi.fn());
++vi.mock("../../services/api/base", () => ({ apiJson: rpc }));
++vi.mock("react-i18next", () => ({ useTranslation: () => ({ i18n: { language: "zh-CN" } }) }));
++
++it.each(["pi", "codex", "deepseek", "custom", "antigravity"] as const)(
++  "switches the running %s member from its edit form and updates the compact panel",
++  async (runtime) => {
++    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
++    const host = document.createElement("div");
++    document.body.append(host);
++    const root = createRoot(host);
++    const ids =
++      runtime !== "antigravity"
++        ? ["workbuddy/glm-5.3-flash", "gpt/gpt-6.3-astra"]
++        : ["gemini-4-neon-high", "claude-sonnet-5-5-medium"];
++    const models = ids.map((id) => ({
++      id,
++      name: id,
++      efforts: runtime === "antigravity" ? undefined : ["low", "medium", "max"],
++    }));
++    const writes: unknown[] = [];
++    rpc.mockImplementation(async (url: string, init?: RequestInit) => {
++      expect(url).toBe("/api/v1/groups/group/actors/demo/headless/control");
++      if (!init)
++        return {
++          ok: true,
++          result: { state: { running: true, runtime, generation: "active", model_control: true } },
++        };
++      const req = JSON.parse(String(init.body));
++      if (req.action === "set_model") writes.push(req);
++      return {
++        ok: true,
++        result: {
++          source: runtime === "antigravity" ? "Antigravity" : "Magpie",
++          mode: ["deepseek", "custom"].includes(runtime) ? "gateway" : "native",
++          current: req.model ?? ids[0],
++          effort: req.effort ?? "low",
++          models,
++        },
++      };
++    });
++    const props = { groupId: "group", actorId: "demo", running: true, runtime };
++    try {
++      await act(async () =>
++        root.render(
++          <>
++            <LiveModelPicker {...props} />
++            <LiveModelPicker {...props} compact />
++          </>,
++        ),
++      );
++      const [edit, view] = Array.from(
++        host.querySelectorAll<HTMLButtonElement>('button[aria-haspopup="dialog"]'),
++      );
++      expect(edit.title).toContain(ids[0]);
++      expect(host.textContent).toContain(runtime === "antigravity" ? "Antigravity" : "Magpie");
++      await act(async () => edit.click());
++      if (runtime !== "antigravity") {
++        expect(document.querySelector('[data-model-id="gpt/gpt-6.3-astra"]')).toBeNull();
++        await act(async () =>
++          document.querySelector<HTMLButtonElement>('button[aria-label="gpt"]')!.click(),
++        );
++      }
++      await act(async () =>
++        document.querySelector<HTMLElement>('[data-model-id="' + ids[1] + '"]')!.click(),
++      );
++      if (runtime !== "antigravity") {
++        const effort = host.querySelector("select")!;
++        await act(async () => {
++          effort.value = "max";
++          effort.dispatchEvent(new Event("change", { bubbles: true }));
++        });
++      }
++      expect(writes).toHaveLength(0);
++      await act(async () =>
++        Array.from(host.querySelectorAll("button"))
++          .find((x) => x.textContent === "切换")!
++          .click(),
++      );
++      expect(writes).toEqual([
++        {
++          action: "set_model",
++          generation: "active",
++          model: ids[1],
++          ...(runtime === "antigravity" ? {} : { effort: "max" }),
++        },
++      ]);
++      expect(edit.title).toContain(ids[1]);
++      expect(view.title).toContain(ids[1]);
++      if (runtime !== "antigravity")
++        expect(Array.from(host.querySelectorAll("select")).map((s) => s.value)).toEqual([
++          "max",
++          "max",
++        ]);
++      expect(host.textContent).toContain("已切换");
++    } finally {
++      await act(async () => root.unmount());
++      host.remove();
++    }
++  },
++);
++
++it("separates provider routes, subscriptions and automatic choices in global search", () => {
++  const rows = modelOptions(
++    {
++      source: "Magpie",
++      current: "workbuddy/glm",
++      models: [
++        {
++          id: "workbuddy/glm",
++          name: "GLM 5.4",
++          provider_name: "WorkBuddy",
++          efforts: ["low", "max"],
++        },
++        { id: "gpt/glm", name: "GLM 5.4", provider_name: "blameupstream", efforts: ["high"] },
++        { id: "auto/glm", name: "GLM 5.4", provider_name: "routing group" },
++      ],
++    },
++    true,
++  );
++  expect(new Set(rows.map((m) => m.category)).size).toBe(3);
++  expect(rows.filter((m) => matchesModel(m, "glm54"))).toHaveLength(3);
++  expect(rows.filter((m) => matchesModel(m, "中转站 5.4"))[0].id).toBe("gpt/glm");
++  expect(rows.filter((m) => matchesModel(m, "WorkBuddy glm"))[0].levels).toEqual(["low", "max"]);
++  expect(rows.filter((m) => matchesModel(m, "blame"))[0].line).toBe("gpt");
++});
++
++it("keeps exact native variant ids for intensity-only changes", () => {
++  const data = {
++    source: "Antigravity",
++    current: "gemini-test-high",
++    models: [
++      { id: "gemini-test-medium", name: "Gemini test (Medium)" },
++      { id: "gemini-test-high", name: "Gemini test (High)" },
++    ],
++  };
++  const rows = modelOptions(data, true);
++  expect(rows).toHaveLength(1);
++  expect(selectedLevel(findModel(rows, data.current), data)).toBe("high");
++  expect(rows[0].variants!.get("medium")).toBe("gemini-test-medium");
++});
++
++it("applies intensity without changing the model and distinguishes off from inherited", async () => {
++  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
++  const host = document.createElement("div");
++  const root = createRoot(host);
++  const writes: unknown[] = [];
++  rpc.mockImplementation(async (_url: string, init?: RequestInit) => {
++    if (!init)
++      return {
++        ok: true,
++        result: {
++          state: { running: true, runtime: "deepseek", generation: "g", model_control: true },
++        },
++      };
++    const req = JSON.parse(String(init.body));
++    if (req.action === "set_model") writes.push(req);
++    return {
++      ok: true,
++      result: {
++        source: "Magpie",
++        mode: "gateway",
++        current: "workbuddy/ds",
++        effort: req.effort,
++        models: [{ id: "workbuddy/ds", name: "DS", efforts: ["none", "high", "xhigh"] }],
++      },
++    };
++  });
++  try {
++    await act(async () =>
++      root.render(<LiveModelPicker groupId="group" actorId="x" running runtime="deepseek" />),
++    );
++    const strength = host.querySelector("select")!;
++    expect(Array.from(strength.options).map((o) => o.value)).toEqual(["", "none", "high", "xhigh"]);
++    const commit = Array.from(host.querySelectorAll("button")).find(
++      (x) => x.textContent === "切换",
++    )!;
++    expect(commit.disabled).toBe(true);
++    for (const opt of ["none", ""]) {
++      await act(async () => {
++        strength.value = opt;
++        strength.dispatchEvent(new Event("change", { bubbles: true }));
++      });
++      await act(async () => commit.click());
++    }
++    expect(writes).toEqual([
++      { generation: "g", model: "workbuddy/ds", action: "set_model", effort: "none" },
++      { generation: "g", model: "workbuddy/ds", action: "set_model" },
++    ]);
++  } finally {
++    await act(async () => root.unmount());
++  }
++});
++
++it("hides the picker when there is no live adapter for this member", async () => {
++  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
++  const host = document.createElement("div");
++  const root = createRoot(host);
++  rpc
++    .mockClear()
++    .mockResolvedValue({
++      ok: true,
++      result: {
++        state: { running: true, runtime: "custom", generation: "active", model_control: false },
++      },
++    });
++  try {
++    await act(async () =>
++      root.render(<LiveModelPicker groupId="group" actorId="local" running runtime="custom" />),
++    );
++    expect(host.querySelector("select")).toBeNull();
++    expect(rpc).toHaveBeenCalledTimes(1);
++  } finally {
++    await act(async () => root.unmount());
++  }
++});
+diff --git a/web/src/components/headless/LiveModelPicker.tsx b/web/src/components/headless/LiveModelPicker.tsx
+index 3c920a8..605b234 100644
+--- a/web/src/components/headless/LiveModelPicker.tsx
++++ b/web/src/components/headless/LiveModelPicker.tsx
+@@ -1,138 +1,301 @@
+-import { useCallback, useEffect, useRef, useState } from "react";
+-import { RefreshCw } from "lucide-react";
+-import { useTranslation } from "react-i18next";
+-import { apiJson } from "../../services/api/base";
+-import { Button } from "../ui/button";
+-
+-interface Catalog {
+-  source: string | null;
+-  endpoint?: string;
+-  mode?: "gateway" | "native";
+-  default?: string;
+-  missing?: number;
+-  current: string;
+-  models: { id: string; name: string }[];
+-}
+-interface Props {
+-  groupId: string;
+-  actorId: string;
+-  runtime?: string;
+-  running: boolean;
+-  compact?: boolean;
+-}
+-interface SessionState {
+-  state: { generation: string; runtime: string; running: boolean; model_control?: boolean } | null;
+-}
+-
+-export function LiveModelPicker({ groupId, actorId, runtime, running, compact }: Props) {
+-  const { i18n } = useTranslation();
+-  const zh = i18n.language?.startsWith("zh");
+-  const url = "/api/v1/groups/" + encodeURIComponent(groupId) + "/actors/" + encodeURIComponent(actorId) + "/headless/control";
+-  const [session, setSession] = useState<(Catalog & { generation: string }) | null>(null);
+-  const [draft, setDraft] = useState("");
+-  const [busy, setBusy] = useState(false);
+-  const [error, setError] = useState("");
+-  const [notice, setNotice] = useState("");
+-  const serial = useRef(0);
+-  const request = useCallback(async (change?: { generation: string; model: string }) => {
+-    const ticket = ++serial.current;
+-    setError("");
+-    setNotice("");
+-    setBusy(true);
+-    try {
+-      let generation = change?.generation;
+-      if (!generation) {
+-        const status = await apiJson<SessionState>(url);
+-        if (!status.ok) throw new Error(status.error.message);
+-        const active = status.result.state;
+-        if (!active?.running || (runtime && active.runtime !== runtime) || !active.model_control) {
+-          if (serial.current === ticket) setSession(null);
+-          return;
+-        }
+-        generation = active.generation;
+-      }
+-      const result = await apiJson<Catalog>(url, {
+-        method: "POST",
+-        body: JSON.stringify(change ? { ...change, action: "set_model" } : { generation, action: "list_models" }),
+-      });
+-      if (!result.ok) throw new Error(result.error.message);
+-      if (serial.current !== ticket) return;
+-      if (change) window.dispatchEvent(new CustomEvent("cccc-model-update", { detail: { url, generation, ...result.result } }));
+-      setSession({ ...result.result, generation });
+-      setDraft(result.result.current);
+-      if (change) setNotice(zh ? "已切换，下一条消息生效" : "Switched for the next message.");
+-    } catch (e) {
+-      if (serial.current === ticket) {
+-        if (!change) setSession(null);
+-        setError(e instanceof Error ? e.message : (zh ? "请刷新模型列表" : "Refresh the model list."));
+-      }
+-    } finally {
+-      if (serial.current === ticket) setBusy(false);
+-    }
+-  }, [url, runtime, zh]);
+-
+-  useEffect(() => {
+-    setSession(null);
+-    setError("");
+-    setNotice("");
+-    if (!running) return;
+-    void request();
+-    // Keep the member's workspace and its settings dialog in sync.
+-    function updated(event: Event) {
+-      const data = (event as CustomEvent<Catalog & { url: string; generation: string }>).detail;
+-      if (data.url !== url) return;
+-      setSession(data);
+-      setDraft(data.current);
+-      setError("");
+-    }
+-    window.addEventListener("cccc-model-update", updated);
+-    return () => {
+-      serial.current++;
+-      window.removeEventListener("cccc-model-update", updated);
+-    };
+-  }, [request, running, url]);
+-
+-  if (!running || (!session?.source && !error)) return null;
+-  const source = session?.source ?? (zh ? "模型" : "Models");
+-  const gateway = session?.mode === "gateway";
+-  const title = source + (gateway ? (zh ? " · 网关模型" : " · Gateway model") : (zh ? " · 会话模型" : " · Session model"));
+-  const refresh = zh ? "刷新当前会话的模型列表" : "Refresh session models";
+-  return (
+-    <div className={compact ? "shrink-0 px-3 py-2 border-b border-[var(--glass-border-subtle)]" : "mt-4 space-y-2"}>
+-      <div className="flex items-center gap-2 text-xs text-[var(--color-text-muted)]">
+-        <span className="shrink-0">{compact ? source : title}{session && " · " + session.models.length}</span>
+-        <select
+-          aria-label={title}
+-          disabled={busy || !session}
+-          value={draft}
+-          onChange={(event) => { setDraft(event.target.value); setNotice(""); }}
+-          className="glass-input min-w-0 flex-1 rounded-lg border px-2 py-1.5 text-sm text-[var(--color-text-primary)]"
+-        >
+-          {session?.default && <option value={session.default}>{zh ? "跟随智能体" : "Agent default"}</option>}
+-          {!session || (session.current !== session.default && !session.models.some(m => m.id === session.current)) ? (
+-            <option disabled value={session?.current ?? ""}>{busy ? (zh ? "读取中…" : "Loading…") : session?.current ? session.current + (zh ? "（目录外）" : " (unlisted)") : (zh ? "请选择模型" : "Choose a model")}</option>
+-          ) : null}
+-          {session?.models.map(m => (
+-            <option key={m.id} value={m.id}>
+-              {m.id === session.current ? "✓ " : ""}{source === "Magpie" ? m.id : m.name}
+-            </option>
+-          ))}
+-        </select>
+-        <Button type="button" size="sm" variant="secondary" onClick={() => void request()} disabled={busy} title={refresh} aria-label={refresh}>
+-          <RefreshCw size={14} className={busy ? "animate-spin" : ""} />
+-        </Button>
+-        <Button type="button" size="sm" disabled={!session || busy || !draft || draft === session.current}
+-          onClick={() => { if (session) void request({generation: session.generation, model: draft}); }}>
+-          {zh ? "切换" : "Switch"}
+-        </Button>
+-      </div>
+-      {!compact && session?.endpoint && <p className="text-xs text-[var(--color-text-secondary)]">{zh ? "本机网关 " : "Local gateway "}<code>{session.endpoint}</code></p>}
+-      {!compact && session && <p className="text-xs text-[var(--color-text-muted)]">{gateway
+-        ? (zh ? "仅更改此成员发往 Magpie 的模型。终端可能仍显示启动模型，重启后恢复启动设置。" : "Only this member’s Magpie requests change. The terminal may show the startup model. Restart to reset.")
+-        : (zh ? "空闲时切换，仅影响这个成员的下一条及后续消息。启动设置保持不变。" : "Switch while idle for this member’s next messages. Startup settings stay unchanged.")}</p>}
+-      {!compact && !!session?.missing && <p className="text-xs text-[var(--color-text-muted)]">{zh ? `另有 ${session.missing} 个网关模型尚未载入此会话。` : `${session.missing} gateway models are not loaded in this session.`}</p>}
+-      {error && <p role="alert" className="mt-1 text-xs text-rose-500">{error}</p>}
+-      {notice && <p role="status" className="mt-1 text-xs text-[var(--color-text-secondary)]">{notice}</p>}
+-    </div>
+-  );
+-}
++import { useCallback, useEffect, useRef, useState } from "react";
++import { Brain, RefreshCw } from "lucide-react";
++import { useTranslation } from "react-i18next";
++import { apiJson } from "../../services/api/base";
++import { Button } from "../ui/button";
++import { LiveModelMenu } from "./LiveModelMenu";
++import {
++  findModel,
++  levelLabel,
++  modelOptions,
++  selectedLevel,
++  type Catalog,
++  type ModelOption,
++} from "./liveModelCatalog";
++interface Props {
++  groupId: string;
++  actorId: string;
++  runtime?: string;
++  running: boolean;
++  compact?: boolean;
++}
++interface SessionState {
++  state: { generation: string; runtime: string; running: boolean; model_control?: boolean } | null;
++}
++
++export function LiveModelPicker({ groupId, actorId, runtime, running, compact }: Props) {
++  const { i18n } = useTranslation();
++  const zh = !!i18n.language?.startsWith("zh");
++  const url =
++    "/api/v1/groups/" +
++    encodeURIComponent(groupId) +
++    "/actors/" +
++    encodeURIComponent(actorId) +
++    "/headless/control";
++  const [session, setSession] = useState<(Catalog & { generation: string }) | null>(null);
++  const [draft, setDraft] = useState("");
++  const [level, setLevel] = useState("");
++  const [busy, setBusy] = useState(false);
++  const [error, setError] = useState("");
++  const [notice, setNotice] = useState("");
++  const serial = useRef(0);
++  const sync = useCallback(
++    (data: Catalog & { generation: string }) => {
++      setSession(data);
++      setDraft(data.current);
++      setLevel(selectedLevel(findModel(modelOptions(data, zh), data.current), data));
++    },
++    [zh],
++  );
++  const request = useCallback(
++    async (change?: { generation: string; model: string; effort?: string }) => {
++      const ticket = ++serial.current;
++      setError("");
++      setNotice("");
++      setBusy(true);
++      try {
++        let generation = change?.generation;
++        if (!generation) {
++          const status = await apiJson<SessionState>(url);
++          if (!status.ok) throw new Error(status.error.message);
++          const active = status.result.state;
++          if (
++            !active?.running ||
++            (runtime && active.runtime !== runtime) ||
++            !active.model_control
++          ) {
++            if (serial.current === ticket) setSession(null);
++            return;
++          }
++          generation = active.generation;
++        }
++        const result = await apiJson<Catalog>(url, {
++          method: "POST",
++          body: JSON.stringify(
++            change ? { ...change, action: "set_model" } : { generation, action: "list_models" },
++          ),
++        });
++        if (!result.ok) throw new Error(result.error.message);
++        if (serial.current !== ticket) return;
++        if (
++          change &&
++          (result.result.current !== change.model ||
++            (change.effort && result.result.effort !== change.effort))
++        ) {
++          throw new Error(
++            zh
++              ? "运行时未确认新设置，请刷新后检查"
++              : "The runtime did not confirm these settings. Refresh to verify.",
++          );
++        }
++        sync({ ...result.result, generation });
++        if (change)
++          window.dispatchEvent(
++            new CustomEvent("cccc-model-update", { detail: { url, generation, ...result.result } }),
++          );
++        if (change) setNotice(zh ? "已切换，下一条消息生效" : "Switched for the next message.");
++      } catch (e) {
++        if (serial.current === ticket) {
++          if (!change) setSession(null);
++          setError(
++            e instanceof Error ? e.message : zh ? "请刷新模型列表" : "Refresh the model list.",
++          );
++        }
++      } finally {
++        if (serial.current === ticket) setBusy(false);
++      }
++    },
++    [url, runtime, zh, sync],
++  );
++
++  useEffect(() => {
++    setSession(null);
++    setError("");
++    setNotice("");
++    if (!running) return;
++    void request();
++    // Keep the member's workspace and its settings dialog in sync.
++    function updated(event: Event) {
++      const data = (event as CustomEvent<Catalog & { url: string; generation: string }>).detail;
++      if (data.url !== url) return;
++      if (!data?.generation) return;
++      serial.current++;
++      setBusy(false);
++      sync(data);
++      setError("");
++      setNotice("");
++    }
++    window.addEventListener("cccc-model-update", updated);
++    return () => {
++      serial.current++;
++      window.removeEventListener("cccc-model-update", updated);
++    };
++  }, [request, running, url, sync]);
++
++  if (!running || (!session?.source && !error)) return null;
++  const source = session?.source ?? (zh ? "模型" : "Models");
++  const gateway = session?.mode === "gateway";
++  const title =
++    source +
++    (gateway ? (zh ? " · 网关模型" : " · Gateway model") : zh ? " · 会话模型" : " · Session model");
++  const refresh = zh ? "刷新当前会话的模型列表" : "Refresh session models";
++  const options = session ? modelOptions(session, zh) : [];
++  const picked = findModel(options, draft);
++  const current = session && findModel(options, session.current);
++  const levels = picked?.levels ?? [];
++  const strength = zh ? "思考强度" : "Reasoning effort";
++  const target = picked?.variants?.get(level) ?? draft;
++  const changed =
++    !!session &&
++    !!picked &&
++    (target !== session.current || level !== selectedLevel(current ?? undefined, session));
++  const fallback = busy
++    ? zh
++      ? "读取中…"
++      : "Loading…"
++    : session?.current
++      ? session.current + (zh ? "（目录外）" : " (unlisted)")
++      : zh
++        ? "请选择模型"
++        : "Choose a model";
++  const choose = (item: ModelOption) => {
++    if (!session) return;
++    const selected = current?.id === item.id;
++    setDraft(selected ? session.current : item.id);
++    const compatible = item.levels.includes(level) ? level : "";
++    const preferred = item.levels.includes("medium") ? "medium" : item.levels[0] || "";
++    setLevel(selected ? selectedLevel(item, session) : compatible || (gateway ? "" : preferred));
++    setNotice("");
++    setError("");
++  };
++  return (
++    <div
++      className={
++        compact
++          ? "shrink-0 px-3 py-2 border-b border-[var(--glass-border-subtle)]"
++          : "mt-4 space-y-2"
++      }
++    >
++      <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-[var(--color-text-muted)]">
++        <div className="flex min-w-0 flex-[2_1_16rem] items-center gap-2">
++          <span className="shrink-0">
++            {source}
++            {session && " · " + session.models.length}
++          </span>
++          <LiveModelMenu
++            zh={zh}
++            title={title}
++            options={options}
++            picked={picked}
++            target={target}
++            fallback={fallback}
++            disabled={busy || !session}
++            onPick={choose}
++          />
++        </div>
++        <div className="flex min-w-0 flex-[1_1_auto] items-center justify-end gap-1.5">
++          {session && (
++            <label className="glass-input flex min-h-9 min-w-0 flex-1 items-center gap-1.5 rounded-lg border px-2">
++              <Brain size={14} className="shrink-0" />
++              <span className="shrink-0">{strength}</span>
++              <select
++                aria-label={strength}
++                value={level}
++                disabled={busy || !levels.length}
++                onChange={(event) => {
++                  setLevel(event.target.value);
++                  setNotice("");
++                  setError("");
++                }}
++                className="min-w-0 flex-1 cursor-pointer bg-transparent py-1 text-[13px] text-[var(--color-text-primary)] disabled:cursor-default disabled:opacity-60"
++              >
++                {!levels.length ? (
++                  <option value="">
++                    {draft === session.default
++                      ? zh
++                        ? "跟随"
++                        : "Inherited"
++                      : zh
++                        ? "不可调"
++                        : "Fixed"}
++                  </option>
++                ) : (
++                  (gateway || !level) && (
++                    <option value="" disabled={!gateway}>
++                      {gateway ? (zh ? "跟随" : "Inherited") : zh ? "默认" : "Default"}
++                    </option>
++                  )
++                )}
++                {levels.map((l) => (
++                  <option key={l} value={l}>
++                    {levelLabel(l, zh)}
++                  </option>
++                ))}
++              </select>
++            </label>
++          )}
++          <Button
++            type="button"
++            size="iconSm"
++            variant="secondary"
++            onClick={() => void request()}
++            disabled={busy}
++            title={refresh}
++            aria-label={refresh}
++          >
++            <RefreshCw size={14} className={busy ? "animate-spin" : ""} />
++          </Button>
++          <Button
++            type="button"
++            size="sm"
++            disabled={busy || !changed}
++            onClick={() => {
++              if (session)
++                void request({
++                  generation: session.generation,
++                  model: target,
++                  ...(level && !picked?.variants ? { effort: level } : {}),
++                });
++            }}
++          >
++            {zh ? "切换" : "Switch"}
++          </Button>
++        </div>
++      </div>
++      {!compact && session?.endpoint && (
++        <p className="text-xs text-[var(--color-text-secondary)]">
++          {zh ? "本机网关 " : "Local gateway "}
++          <code>{session.endpoint}</code>
++        </p>
++      )}
++      {!compact && session && (
++        <p className="text-xs text-[var(--color-text-muted)]">
++          {gateway
++            ? zh
++              ? "仅更改此成员发往 Magpie 的模型。终端可能仍显示启动模型，重启后恢复启动设置。"
++              : "Only this member’s Magpie requests change. The terminal may show the startup model. Restart to reset."
++            : zh
++              ? "空闲时切换，仅影响这个成员的下一条及后续消息。启动设置保持不变。"
++              : "Switch while idle for this member’s next messages. Startup settings stay unchanged."}
++        </p>
++      )}
++      {!compact && !!session?.missing && (
++        <p className="text-xs text-[var(--color-text-muted)]">
++          {zh
++            ? `另有 ${session.missing} 个网关模型尚未载入此会话。`
++            : `${session.missing} gateway models are not loaded in this session.`}
++        </p>
++      )}
++      {error && (
++        <p role="alert" className="mt-1 text-xs text-rose-500">
++          {error}
++        </p>
++      )}
++      {notice && (
++        <p role="status" className="mt-1 text-xs text-[var(--color-text-secondary)]">
++          {notice}
++        </p>
++      )}
++    </div>
++  );
++}
+diff --git a/web/src/components/headless/liveModelCatalog.ts b/web/src/components/headless/liveModelCatalog.ts
+new file mode 100644
+index 0000000..507ef8c
+--- /dev/null
++++ b/web/src/components/headless/liveModelCatalog.ts
+@@ -0,0 +1,189 @@
++export interface LiveModel {
++  id: string;
++  name: string;
++  provider?: string;
++  provider_name?: string;
++  efforts?: string[];
++  context?: number;
++  vision?: boolean;
++  free?: boolean;
++}
++
++export interface Catalog {
++  source: string | null;
++  endpoint?: string;
++  mode?: "gateway" | "native";
++  default?: string;
++  missing?: number;
++  current: string;
++  effort?: string | null;
++  models: LiveModel[];
++}
++
++export interface ModelOption extends LiveModel {
++  line: string;
++  lineName: string;
++  category: string;
++  family: string;
++  levels: string[];
++  variants?: Map<string, string>;
++}
++
++const subscriptions = new Map([
++  ["workbuddy", "WorkBuddy"],
++  ["workbuddy-ai", "WorkBuddy AI"],
++  ["qwenwork", "QwenWork"],
++  ["claude-code", "Claude Code"],
++  ["antigravity", "Antigravity"],
++  ["copilot", "Copilot"],
++  ["codex", "Codex"],
++  ["qoder", "Qoder"],
++  ["gemini-cli", "Gemini CLI"],
++  ["chatgpt", "ChatGPT"],
++]);
++const families = [
++  "DeepSeek",
++  "GPT",
++  "GLM",
++  "Kimi",
++  "Qwen",
++  "MiniMax",
++  "Grok",
++  "Gemini",
++  "Claude",
++  "Hy",
++  "Step",
++  "MiMo",
++  "Ling",
++];
++const names: Record<string, string> = {
++  none: "关闭",
++  off: "关闭",
++  minimal: "极低",
++  low: "低",
++  medium: "中",
++  high: "高",
++  xhigh: "超高",
++  max: "最高",
++  auto: "自动",
++  default: "默认",
++};
++
++export function levelLabel(value: string, zh: boolean) {
++  if (zh) return names[value] || value;
++  return value === "none" ? "Off" : value.slice(0, 1).toUpperCase() + value.slice(1);
++}
++
++// Magpie owns the full identifier. Never rebuild it from the displayed name:
++// equal models on two routes, and ids containing spaces or slashes, are distinct.
++export function modelOptions(catalog: Catalog, zh: boolean) {
++  const magpie = catalog.source === "Magpie";
++  const options: ModelOption[] = [];
++  const variants = new Map<string, ModelOption>();
++  for (const m of catalog.models) {
++    const slash = m.id.indexOf("/");
++    const local = slash < 0 ? m.id : m.id.slice(slash + 1);
++    const line = magpie
++      ? m.provider || (slash > 0 ? m.id.slice(0, slash) : "magpie")
++      : catalog.source || "Native";
++    const route = line === "auto" || line === "group";
++    const lineName = route
++      ? line === "auto"
++        ? zh
++          ? "自动路由"
++          : "Auto routing"
++        : zh
++          ? "自定义路由"
++          : "Routing groups"
++      : m.provider_name || subscriptions.get(line) || line;
++    const family =
++      families.find((f) => local.toLowerCase().startsWith(f.toLowerCase())) ||
++      (zh ? "其他模型" : "Other models");
++    const category = !magpie
++      ? zh
++        ? "原生会话"
++        : "Native"
++      : route
++        ? zh
++          ? "路由组"
++          : "Routing"
++        : subscriptions.has(line)
++          ? zh
++            ? "订阅与应用"
++            : "Subscriptions"
++          : zh
++            ? "中转站 / API"
++            : "Relays / API";
++    const name = m.name && m.name !== m.id ? m.name : local;
++    const option: ModelOption = {
++      ...m,
++      name,
++      line,
++      lineName,
++      category,
++      family,
++      levels: m.efforts ?? [],
++    };
++    // ACP advertises exact per-level ids. Only offer variants that are
++    // actually present in this session, never synthesize a new model id.
++    const match =
++      catalog.source === "Antigravity" &&
++      m.id.match(/^(.+)-(minimal|low|medium|high|xhigh|max|none|off)$/);
++    if (match) {
++      const [, base, level] = match;
++      const entry = variants.get(base);
++      if (entry) {
++        entry.variants!.set(level, m.id);
++        entry.levels.push(level);
++        continue;
++      }
++      option.variants = new Map([[level, m.id]]);
++      option.levels = [level];
++      option.name = name.replace(/[\s(\-·]+(minimal|low|medium|high|xhigh|max|none|off)\)?$/i, "");
++      variants.set(base, option);
++    }
++    options.push(option);
++  }
++  if (catalog.default)
++    options.unshift({
++      id: catalog.default,
++      name: zh ? "跟随智能体" : "Agent default",
++      line: "@default",
++      lineName: zh ? "启动设置" : "Startup",
++      category: zh ? "默认" : "Default",
++      family: "",
++      levels: [],
++    });
++  return options;
++}
++
++export function findModel(options: ModelOption[], id: string) {
++  return options.find(
++    (m) => m.id === id || (m.variants && Array.from(m.variants.values()).includes(id)),
++  );
++}
++
++export function selectedLevel(m: ModelOption | undefined, catalog: Catalog) {
++  if (m?.variants)
++    return Array.from(m.variants).find(([, id]) => id === catalog.current)?.[0] ?? "";
++  return catalog.effort && m?.levels.includes(catalog.effort) ? catalog.effort : "";
++}
++
++export function matchesModel(m: ModelOption, filter: string) {
++  const normalize = (s: string) => s.toLowerCase().replace(/[\s._\-\/]+/g, "");
++  const fields = [m.id, m.name, m.lineName, m.line, m.category, m.family].map(normalize);
++  return filter
++    .trim()
++    .split(/\s+/)
++    .every((term) => fields.some((field) => field.includes(normalize(term))));
++}
++
++export function buckets<T>(items: T[], key: (item: T) => string) {
++  const grouped = new Map<string, T[]>();
++  for (const item of items) {
++    const k = key(item);
++    if (!grouped.has(k)) grouped.set(k, []);
++    grouped.get(k)!.push(item);
++  }
++  return Array.from(grouped);
++}

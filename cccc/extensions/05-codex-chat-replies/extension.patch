@@ -1,0 +1,1276 @@
+diff --git a/crates/cccc-daemon/src/ops/actor_delivery.rs b/crates/cccc-daemon/src/ops/actor_delivery.rs
+index cd208af..71b5fe3 100644
+--- a/crates/cccc-daemon/src/ops/actor_delivery.rs
++++ b/crates/cccc-daemon/src/ops/actor_delivery.rs
+@@ -48,7 +48,9 @@ type DeliveryKey = (String, String, String);
+ 
+ pub(super) fn terminal_submit_sequence(actor: &Actor) -> &'static [&'static [u8]] {
+     match actor.submit {
+-        ActorSubmit::Enter if actor.runtime == ActorRuntime::Codex => CODEX_SUBMIT,
++        // A second Enter can land in a newly opened Codex approval prompt.
++        // Keep the Windows End key, but never submit twice for a member.
++        ActorSubmit::Enter if actor.runtime == ActorRuntime::Codex => &CODEX_SUBMIT[..1],
+         ActorSubmit::Enter if actor.runtime == ActorRuntime::Copilot => &[b"\r", b"\r"],
+         ActorSubmit::Enter => &[b"\r"],
+         ActorSubmit::Newline => &[b"\n"],
+diff --git a/crates/cccc-daemon/src/ops/actor_delivery_render.rs b/crates/cccc-daemon/src/ops/actor_delivery_render.rs
+index b0874bb..36d1856 100644
+--- a/crates/cccc-daemon/src/ops/actor_delivery_render.rs
++++ b/crates/cccc-daemon/src/ops/actor_delivery_render.rs
+@@ -23,7 +23,7 @@ pub(crate) fn test_group() -> GroupDoc {
+ }
+ mod system_notify;
+ 
+-fn render_message(group: &GroupDoc, event: &Event, reply_closed: bool) -> Option<String> {
++pub(super) fn render_message(group: &GroupDoc, event: &Event, reply_closed: bool) -> Option<String> {
+     if event.kind == "system.notify" {
+         return render_system(group, event);
+     }
+diff --git a/crates/cccc-daemon/src/ops/actor_delivery_worker.rs b/crates/cccc-daemon/src/ops/actor_delivery_worker.rs
+index a76020e..7fa5c8f 100644
+--- a/crates/cccc-daemon/src/ops/actor_delivery_worker.rs
++++ b/crates/cccc-daemon/src/ops/actor_delivery_worker.rs
+@@ -1629,7 +1629,7 @@ mod tests {
+         actor.runtime = ActorRuntime::Codex;
+         // On Windows, End first: see CODEX_SUBMIT.
+         let first: &[u8] = if cfg!(windows) { b"\x1b[F\r" } else { b"\r" };
+-        assert_eq!(submit_sequence(&actor), &[first, b"\r".as_slice()]);
++        assert_eq!(submit_sequence(&actor), &[first]);
+ 
+         actor.runtime = ActorRuntime::Copilot;
+         assert_eq!(
+diff --git a/crates/cccc-daemon/src/ops/codex_voice_analyst/control.rs b/crates/cccc-daemon/src/ops/codex_voice_analyst/control.rs
+index 3fc2f45..4382c5c 100644
+--- a/crates/cccc-daemon/src/ops/codex_voice_analyst/control.rs
++++ b/crates/cccc-daemon/src/ops/codex_voice_analyst/control.rs
+@@ -277,6 +277,20 @@ impl AnalystSession {
+         }
+     }
+ 
++    /// Read only the summaries of the actor's own recent turns. Never request
++    /// the full transcript, raw tool outputs or any other thread.
++    pub(crate) async fn recent_chat_turns(&self) -> io::Result<Value> {
++        let ManagedProtocol::Codex(protocol) = &self.protocol else {
++            return Err(io::Error::new(io::ErrorKind::Unsupported, "Not a Codex session"));
++        };
++        protocol.request(
++            "thread/turns/list",
++            json!({"threadId":self.thread_id,"itemsView":"summary","sortDirection":"desc",
++                   "deferImages":true,"limit":24}),
++            Duration::from_secs(6),
++        ).await
++    }
++
+     pub(crate) async fn respond_mcp_elicitation(
+         &self,
+         expected_generation: &str,
+diff --git a/crates/cccc-daemon/src/ops/local_headless/codex_chat.rs b/crates/cccc-daemon/src/ops/local_headless/codex_chat.rs
+new file mode 100644
+index 0000000..41b7954
+--- /dev/null
++++ b/crates/cccc-daemon/src/ops/local_headless/codex_chat.rs
+@@ -0,0 +1,184 @@
++//! A managed Codex viewer and CCCC both receive server requests. Answering
++//! "unsupported" from the observer races (and usually preempts) the operator.
++//! Keep the original request pending until a human or the native viewer acts.
++use super::{Session, block_on_managed, poisoned};
++use crate::ops::codex_voice_analyst::{AnalystEvent, ElicitationAction};
++use cccc_contracts::Event;
++use cccc_core::{GroupDoc, GroupStore, ledger};
++use serde_json::{Value, json};
++use std::collections::{BTreeMap, HashMap};
++use std::io;
++
++#[derive(Default)]
++pub(super) struct Chat {
++    pending: BTreeMap<String, AnalystEvent>,
++    revision: u64,
++}
++
++fn chat_request(message: &Value, thread: &str, turn: &str) -> bool {
++    let p = &message["params"];
++    let meta = &p["_meta"];
++    message["method"] == "mcpServer/elicitation/request"
++        && (message["id"].is_string() || message["id"].is_i64())
++        && !thread.is_empty() && p["threadId"] == thread
++        && !turn.is_empty() && p["turnId"] == turn
++        && p["serverName"] == "cccc" && p["mode"] == "form"
++        && meta["codex_approval_kind"] == "mcp_tool_call"
++        && matches!(meta["tool_name"].as_str(), Some("cccc_message_send" | "cccc_message_reply"))
++        && meta["tool_params"].is_object()
++        && p["requestedSchema"]["properties"].as_object().is_some_and(|v| v.is_empty())
++        && p["requestedSchema"]["required"].as_array().is_none_or(|v| v.is_empty())
++}
++
++impl Chat {
++    pub(super) fn project(&self, state: &mut Value) {
++        state["codex_chat_revision"] = json!(self.revision);
++        state["permissions"] = Value::Array(self.pending.iter().map(|(key, event)| {
++            let meta = &event.message["params"]["_meta"];
++            json!({"request_id": key, "kind":"permission", "title": meta["tool_name"],
++                   "details": meta["tool_params"]})
++        }).collect());
++    }
++
++    fn retire(&mut self, method: &str, p: &Value) {
++        if method == "serverRequest/resolved" {
++            self.pending.retain(|_, e| e.message["id"] != p["requestId"]);
++        } else if method == "turn/completed" {
++            self.pending.retain(|_, e| e.message["params"]["turnId"] != p["turn"]["id"]);
++            self.revision = self.revision.wrapping_add(1);
++        }
++    }
++}
++
++pub(super) fn observe(session: &Session, message: &Value) -> bool {
++    let method = message["method"].as_str().unwrap_or_default();
++    let p = &message["params"];
++    if p["threadId"] != session.managed.thread_id() {
++        return false;
++    }
++    if matches!(method,"serverRequest/resolved" | "turn/completed") {
++        if let Ok(mut chat) = session.codex_chat.lock() {
++            chat.retire(method,p);
++        }
++        return false;
++    }
++    if method != "mcpServer/elicitation/request" {
++        return false;
++    }
++    let Ok(active) = session.active_turn.lock() else { return false };
++    let Some(turn) = active.as_ref() else { return false };
++    if !chat_request(message,session.managed.thread_id(),&turn.turn_id) {
++        return false;
++    }
++    let Ok(mut chat) = session.codex_chat.lock() else { return false };
++    if !chat.pending.values().any(|e| e.message["id"] == message["id"]) {
++        chat.pending.insert(format!("codex-chat:{}", uuid::Uuid::new_v4().simple()), AnalystEvent {
++            generation: session.managed.generation().to_owned(),
++            requested_delegation_id: None,
++            message: message.clone(),
++        });
++    }
++    true
++}
++
++pub(super) fn respond(session: &Session, key: &str, allow: bool) -> io::Result<()> {
++    let stale = || io::Error::new(io::ErrorKind::NotFound,"该确认已处理或已过期");
++    let active = session.active_turn.lock().map_err(|_| poisoned())?;
++    let turn = active.as_ref().ok_or_else(stale)?;
++    let mut chat = session.codex_chat.lock().map_err(|_| poisoned())?;
++    let event = chat.pending.get(key).ok_or_else(stale)?;
++    if !chat_request(&event.message,session.managed.thread_id(),&turn.turn_id) {
++        return Err(stale());
++    }
++    let action = if allow { ElicitationAction::Accept } else { ElicitationAction::Decline };
++    block_on_managed(session.managed.respond_mcp_elicitation(
++        session.managed.generation(), event, action,
++    ))?;
++    chat.pending.remove(key);
++    Ok(())
++}
++
++/// This view is never written to the ledger, a member's inbox, or the SSE
++/// stream. Only the owning Web operator can fetch it, on demand.
++pub(super) fn replies(session: &Session) -> io::Result<Value> {
++    let store = GroupStore::new(session.home.clone())?;
++    let group = store.load(&session.group_id)?;
++    let path = store.ledger_path(&group.group_id)?;
++    let result = block_on_managed(session.managed.recent_chat_turns())?;
++    let turns = result["data"].as_array()
++        .ok_or_else(||io::Error::other("Codex turn summaries unavailable"))?;
++    ledger::inspect(&path, |events, index| {
++        let mut rows = Vec::new();
++        let mut budget = 512 * 1024;
++        for turn in turns {
++            if let Some(row) = linked_reply(&group, &session.actor_id, events, index, turn) {
++                let size = row["text"].as_str().map_or(0,str::len);
++                if size > budget { break; }
++                budget -= size;
++                rows.push(row);
++            }
++        }
++        json!({"replies": rows})
++    })
++}
++
++fn seconds(ts: &str) -> Option<i64> {
++    chrono::DateTime::parse_from_rfc3339(ts).ok().map(|d| d.timestamp())
++}
++
++fn field<'a>(e: &'a Event, key: &str) -> &'a str {
++    e.data.get(key).and_then(Value::as_str).unwrap_or_default()
++}
++
++fn linked_reply(
++    group: &GroupDoc, actor: &str, events: &[Event], index: &HashMap<String,usize>, turn: &Value,
++) -> Option<Value> {
++    if turn["status"] != "completed" || !turn["error"].is_null() { return None; }
++    let start = turn["startedAt"].as_i64()?;
++    let end = turn["completedAt"].as_i64()?;
++    let items = turn["items"].as_array()?;
++    let mut users = items.iter().filter(|item| item["type"] == "userMessage");
++    let input = users.next()?["content"].as_array()?;
++    if users.next().is_some() || input.len() != 1 || input[0]["type"] != "text" { return None; }
++    let prompt = input[0]["text"].as_str()?.replace("\r\n","\n");
++    let mut headers = prompt.lines().filter(|line| line.starts_with("[cccc] ") && line.contains(" [event_id="));
++    let header = headers.next()?;
++    if headers.next().is_some() || !header.starts_with("[cccc] user → ") { return None; }
++    let id = header.split_once(" [event_id=")?.1.split([' ',']']).next()?;
++    let pos = *index.get(id)?;
++    let question = events.get(pos)?;
++    let member = group.actors.iter().find(|a| a.id == actor)?;
++    if question.kind != "chat.message" || question.by != "user" || question.group_id != group.group_id
++        || question.id != id || seconds(&question.ts)? < seconds(&member.created_at)?
++        || !crate::ops::actor_delivery::event_targets_actor(group,question,actor)
++        || !field(question,"src_group_id").is_empty() || !field(question,"dst_group_id").is_empty()
++    { return None; }
++    let envelope = crate::ops::actor_delivery_render::render_message(group,question,false)?;
++    if !prompt.contains(&envelope.replace("\r\n","\n")) { return None; }
++    let reply = items.iter().rev().find(|item| item["type"]=="agentMessage")?;
++    if reply["phase"] != "final_answer" { return None; }
++    let text = reply["text"].as_str()?.trim();
++    if text.is_empty() { return None; }
++    let mut delivered = false;
++    for e in &events[pos+1..] {
++        if e.group_id != group.group_id { continue; }
++        if e.kind == "runtime.delivery" && e.by == "system"
++            && field(e,"actor_id") == actor && field(e,"source_event_id") == id
++            && field(e,"transport") == "managed_session" && field(e,"state") == "accepted"
++            && seconds(&e.ts)?.abs_diff(start) <= 8 {
++            delivered = true;
++        }
++        if e.kind == "chat.message" && e.by == actor {
++            let addressed = e.data.get("to").and_then(Value::as_array)
++                .is_some_and(|to| to.iter().any(|a| a == "user"));
++            if field(e,"reply_to") == id || field(e,"text").trim() == text
++                || (addressed && field(e,"reply_to").is_empty() && (start..=end+1).contains(&seconds(&e.ts)?)) {
++                return None;
++            }
++        }
++    }
++    delivered.then(||json!({"event_id":id,"text":text,"completed_at":end}))
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/crates/cccc-daemon/src/ops/local_headless/codex_chat/tests.rs b/crates/cccc-daemon/src/ops/local_headless/codex_chat/tests.rs
+new file mode 100644
+index 0000000..38f6188
+--- /dev/null
++++ b/crates/cccc-daemon/src/ops/local_headless/codex_chat/tests.rs
+@@ -0,0 +1,142 @@
++use super::*;
++use crate::ops::actor_delivery_render::{render_message, test_group};
++
++fn request() -> Value {
++    json!({"id":0,"method":"mcpServer/elicitation/request","params":{
++        "threadId":"own","turnId":"live","mode":"form","serverName":"cccc",
++        "_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"cccc_message_reply",
++                 "tool_params":{"text":"preview","to":["user"]},"persist":["session","always"]},
++        "requestedSchema":{"type":"object","properties":{}}
++    }})
++}
++
++#[test]
++fn only_current_message_confirmations_are_owned() {
++    let mut req = request();
++    assert!(chat_request(&req,"own","live"));
++    assert!(!chat_request(&req,"foreign","live"));
++    assert!(!chat_request(&req,"own","old"));
++    req["params"]["_meta"]["tool_name"]=json!("cccc_message_send");
++    assert!(chat_request(&req,"own","live"));
++    for (path,value) in [
++        ("/params/serverName", json!("other")),
++        ("/params/mode", json!("url")),
++        ("/params/_meta/tool_name",json!("cccc_task")),
++        ("/params/requestedSchema/properties",json!({"extra":{"type":"string"}})),
++        ("/params/_meta/codex_approval_kind",json!("other")),
++    ] {
++        let mut invalid=request();
++        *invalid.pointer_mut(path).unwrap()=value;
++        assert!(!chat_request(&invalid,"own","live"));
++    }
++}
++
++#[test]
++fn native_viewer_and_turn_completion_retire_the_pending_request() {
++    let mut chat = Chat::default();
++    for n in [0,1] {
++        let mut message=request();
++        message["id"]=json!(n);
++        chat.pending.insert(format!("codex-chat:{n}"), AnalystEvent {
++            generation:"generation".into(),message,requested_delegation_id:None
++        });
++    }
++    let mut state=json!({});
++    chat.project(&mut state);
++    assert_eq!(state["permissions"][0]["details"]["text"],"preview");
++    assert!(!state.to_string().contains("persist"));
++    chat.retire("serverRequest/resolved",&json!({"requestId":0}));
++    assert_eq!(chat.pending.len(),1);
++    chat.retire("turn/completed",&json!({"turn":{"id":"live"}}));
++    assert!(chat.pending.is_empty());
++    assert_eq!(chat.revision,1);
++}
++
++fn fixture() -> (GroupDoc,Vec<Event>,Value) {
++    let mut group=test_group();
++    let mut actor=cccc_contracts::Actor::new("manager");
++    actor.created_at="2026-11-02T00:00:00Z".into();
++    actor.runtime=cccc_contracts::ActorRuntime::Codex;
++    group.actors.push(actor);
++    let mut q=Event::new("chat.message",&group.group_id);
++    q.ts="2026-12-27T16:05:37Z".into();
++    q.by="user".into();
++    q.data=json!({"to":["manager"],"message_mode":"send","text":"question"}).as_object().unwrap().clone();
++    let mut d=Event::new("runtime.delivery",&group.group_id);
++    d.ts="2026-12-27T16:05:39Z".into();
++    d.by="system".into();
++    d.data=json!({"source_event_id":q.id,"state":"accepted","actor_id":"manager",
++                 "transport":"managed_session"}).as_object().unwrap().clone();
++    let start=seconds(&d.ts).unwrap();
++    let prompt=format!("[CCCC] You are manager\n\n{}\n\n[cccc] guidance",render_message(&group,&q,false).unwrap());
++    let turn=json!({"status":"completed","startedAt":start,"completedAt":start+60,"items":[
++        {"type":"userMessage","content":[{"type":"text","text":prompt}]},
++        {"type":"agentMessage","phase":"commentary","text":"private working notes"},
++        {"type":"agentMessage","phase":"final_answer","text":"final"}
++    ]});
++    (group,vec![q,d],turn)
++}
++
++fn link(group:&GroupDoc,events:&[Event],turn:&Value) -> Option<Value> {
++    let index=HashMap::from([(events[0].id.clone(),0)]);
++    linked_reply(group,"manager",events,&index,turn)
++}
++
++#[test]
++fn preview_needs_an_accepted_exact_question_and_final_phase() {
++    let (mut group,mut events,turn)=fixture();
++    let answer=link(&group,&events,&turn).unwrap();
++    assert_eq!(answer["text"],"final");
++    assert_eq!(answer["event_id"],events[0].id);
++    assert!(!answer.to_string().contains("private working notes"));
++    for (path,value) in [
++        ("/items/2/phase",json!("commentary")),
++        ("/items/2/type",json!("reasoning")),
++        ("/items/0/content/0/text",json!("manual")),
++        ("/status",json!("interrupted")),
++        ("/startedAt",json!(0)),
++    ] {
++        let mut invalid=turn.clone();
++        *invalid.pointer_mut(path).unwrap()=value;
++        assert!(link(&group,&events,&invalid).is_none());
++    }
++    assert!(link(&group,&events[..1],&turn).is_none());
++    let mut extra=turn.clone();
++    extra["items"].as_array_mut().unwrap().push(turn["items"][0].clone());
++    assert!(link(&group,&events,&extra).is_none());
++    events[1].data.insert("actor_id".into(),json!("other"));
++    assert!(link(&group,&events,&turn).is_none());
++    events[1].data.insert("actor_id".into(),json!("manager"));
++    group.actors[0].created_at="2026-12-28T00:00:00Z".into();
++    assert!(link(&group,&events,&turn).is_none());
++}
++
++#[test]
++fn a_posted_answer_replaces_the_preview() {
++    let (group,mut events,turn)=fixture();
++    let mut posted=Event::new("chat.message",&group.group_id);
++    posted.by="manager".into();
++    posted.data.insert("reply_to".into(),json!(events[0].id));
++    events.push(posted);
++    assert!(link(&group,&events,&turn).is_none());
++    events[2].by="someone-else".into();
++    assert!(link(&group,&events,&turn).is_some());
++}
++
++
++#[test]
++#[ignore = "requires a selected single-turn replay in CCCC_CHAT_REPLAY"]
++fn replay_one_selected_turn() {
++    let path = std::env::var_os("CCCC_CHAT_REPLAY").expect("input file");
++    let data: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
++    let events: Vec<Event> = serde_json::from_value(data["events"].clone()).unwrap();
++    let mut group=test_group();
++    group.group_id=events[0].group_id.clone();
++    let mut member=cccc_contracts::Actor::new("manager");
++    member.created_at=group.created_at.clone();
++    member.runtime=cccc_contracts::ActorRuntime::Codex;
++    group.actors.push(member);
++    let answer=link(&group,&events,&data["turn"]).expect("matched the exact accepted input");
++    assert!(answer["event_id"]==events[0].id);
++    assert!(answer["text"]==data["turn"]["items"].as_array().unwrap().last().unwrap()["text"]);
++}
+diff --git a/crates/cccc-daemon/src/ops/local_headless/managed_reader.rs b/crates/cccc-daemon/src/ops/local_headless/managed_reader.rs
+index 4203a84..fe73e37 100644
+--- a/crates/cccc-daemon/src/ops/local_headless/managed_reader.rs
++++ b/crates/cccc-daemon/src/ops/local_headless/managed_reader.rs
+@@ -119,6 +119,7 @@ pub(crate) async fn verify_claude_reader_release(
+         stop_lock: Mutex::new(()),
+         startup_prompt: Mutex::new(None),
+         active_turn: Mutex::new(None),
++        codex_chat: Mutex::default(),
+         journal_private: Vec::new(),
+     });
+     let weak = Arc::downgrade(&session);
+diff --git a/crates/cccc-daemon/src/ops/local_headless/mod.rs b/crates/cccc-daemon/src/ops/local_headless/mod.rs
+index 09ae97b..75731a1 100644
+--- a/crates/cccc-daemon/src/ops/local_headless/mod.rs
++++ b/crates/cccc-daemon/src/ops/local_headless/mod.rs
+@@ -1,5 +1,6 @@
+ #[cfg(all(test, unix))]
+ mod claude_resume_tests;
++mod codex_chat;
+ mod confirmation_pause;
+ mod confirmation_terminal;
+ mod events;
+@@ -33,7 +34,7 @@ pub(crate) fn terminal_command(actor: &cccc_contracts::Actor) -> Vec<String> {
+     provider_cli::base_command(actor)
+ }
+ pub(crate) use supervisor::{
+-    cancel_turn, model_control, respond_interaction, respond_permission, structured_state,
++    cancel_turn, codex_replies, model_control, respond_interaction, respond_permission, structured_state,
+ };
+ pub(crate) use supervisor::{
+     pauses_after_confirmation, registered_generation, registered_running, registered_workspace,
+@@ -299,6 +300,7 @@ struct Session {
+     stop_lock: Mutex<()>,
+     startup_prompt: Mutex<Option<String>>,
+     active_turn: Mutex<Option<ActiveTurn>>,
++    codex_chat: Mutex<codex_chat::Chat>,
+     /// Values the activity journal redacts. They come from the environment this
+     /// launch delivered, so a later settings change cannot unmask what the
+     /// running provider still holds.
+diff --git a/crates/cccc-daemon/src/ops/local_headless/notice_gate_tests.rs b/crates/cccc-daemon/src/ops/local_headless/notice_gate_tests.rs
+index 78609ca..9ac24c9 100644
+--- a/crates/cccc-daemon/src/ops/local_headless/notice_gate_tests.rs
++++ b/crates/cccc-daemon/src/ops/local_headless/notice_gate_tests.rs
+@@ -34,6 +34,7 @@ fn session(temp: &std::path::Path) -> (Session, super::control_fixture::ControlD
+         stop_lock: Mutex::new(()),
+         startup_prompt: Mutex::new(None),
+         active_turn: Mutex::new(None),
++        codex_chat: Mutex::default(),
+         journal_private: Vec::new(),
+     };
+     (session, directory)
+diff --git a/crates/cccc-daemon/src/ops/local_headless/output.rs b/crates/cccc-daemon/src/ops/local_headless/output.rs
+index b3fcf91..d501e3f 100644
+--- a/crates/cccc-daemon/src/ops/local_headless/output.rs
++++ b/crates/cccc-daemon/src/ops/local_headless/output.rs
+@@ -4,6 +4,11 @@ use serde_json::{Map, Value, json};
+ use std::collections::BTreeMap;
+ 
+ pub(super) fn handle_message(session: &Session, message: Value) {
++    if session.managed.runtime() == cccc_contracts::ActorRuntime::Codex
++        && super::codex_chat::observe(session, &message)
++    {
++        return;
++    }
+     if message.get("id").is_some() {
+         if message.get("method").and_then(Value::as_str).is_some() {
+             respond_unsupported_server_request(session, &message);
+diff --git a/crates/cccc-daemon/src/ops/local_headless/output_tests.rs b/crates/cccc-daemon/src/ops/local_headless/output_tests.rs
+index d660ae5..5a066bc 100644
+--- a/crates/cccc-daemon/src/ops/local_headless/output_tests.rs
++++ b/crates/cccc-daemon/src/ops/local_headless/output_tests.rs
+@@ -52,6 +52,7 @@ impl Fixture {
+             stop_lock: Mutex::new(()),
+             startup_prompt: Mutex::new(None),
+             active_turn: Mutex::new(None),
++            codex_chat: Mutex::default(),
+             journal_private,
+         };
+         Self {
+diff --git a/crates/cccc-daemon/src/ops/local_headless/shutdown_tests.rs b/crates/cccc-daemon/src/ops/local_headless/shutdown_tests.rs
+index b3a6156..6849800 100644
+--- a/crates/cccc-daemon/src/ops/local_headless/shutdown_tests.rs
++++ b/crates/cccc-daemon/src/ops/local_headless/shutdown_tests.rs
+@@ -126,6 +126,7 @@ async fn shutdown_requests_all_jobs_and_confirms_stops_concurrently() {
+                 stop_lock: Mutex::new(()),
+                 startup_prompt: Mutex::new(None),
+                 active_turn: Mutex::new(None),
++                codex_chat: Mutex::default(),
+                 journal_private: Vec::new(),
+             });
+             sessions()
+diff --git a/crates/cccc-daemon/src/ops/local_headless/supervisor.rs b/crates/cccc-daemon/src/ops/local_headless/supervisor.rs
+index 79b8dd7..8b30739 100644
+--- a/crates/cccc-daemon/src/ops/local_headless/supervisor.rs
++++ b/crates/cccc-daemon/src/ops/local_headless/supervisor.rs
+@@ -529,6 +529,7 @@ fn attach_with_diagnostics(
+         stop_lock: Mutex::new(()),
+         startup_prompt: Mutex::new(Some(prompt)),
+         active_turn: Mutex::new(None),
++        codex_chat: Mutex::default(),
+         journal_private,
+     });
+     if let Err(error) = managed_reader::spawn(Arc::clone(&item), app.subscribe()) {
+@@ -1041,6 +1042,13 @@ fn submit_prepared_admitted(
+     started: &AtomicBool,
+     item: &Session,
+ ) -> BatchSubmission {
++    // Do not paste a new delivery or its Enter into a live confirmation.
++    // The worker keeps deferred messages queued for this same member.
++    if item.managed.runtime() == ActorRuntime::Codex
++        && !item.active_turn.lock().is_ok_and(|turn| turn.is_none())
++    {
++        return BatchSubmission::Deferred;
++    }
+     if item.managed.runtime() == ActorRuntime::Deepseek
+         && super::super::deepseek_runtime::manual_restart_required(home, group, actor)
+     {
+@@ -1388,7 +1396,7 @@ pub(crate) fn structured_state(group: &str, actor: &str) -> Option<serde_json::V
+     // turn, or an ACP prompt CCCC wrote that the provider has not reported started.
+     let working = item.active_turn.lock().is_ok_and(|turn| turn.is_some())
+         || item.managed.has_cancellable_prompt();
+-    Some(serde_json::json!({
++    let mut state = serde_json::json!({
+         "generation": item.managed.generation(),
+         "runtime": item.managed.runtime(),
+         "runtime_mode": item.managed.runtime_mode(),
+@@ -1397,7 +1405,25 @@ pub(crate) fn structured_state(group: &str, actor: &str) -> Option<serde_json::V
+         "permissions": item.managed.permissions(),
+         "running": item.running(),
+         "working": working,
+-    }))
++    });
++    if item.managed.runtime() == cccc_contracts::ActorRuntime::Codex
++        && let Ok(chat) = item.codex_chat.lock()
++    {
++        chat.project(&mut state);
++    }
++    Some(state)
++}
++
++pub(crate) fn codex_replies(group: &str, actor: &str, generation: &str) -> io::Result<serde_json::Value> {
++    if let Some(result) = crate::session_owner::control(
++        group, actor, Some(generation), crate::session_owner::Control::CodexReplies,
++    )? {
++        return Ok(result);
++    }
++    let item = lookup(&(group.to_owned(), actor.to_owned()))
++        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "Actor is not running"))?;
++    item.managed.require_generation(generation)?;
++    super::codex_chat::replies(&item)
+ }
+ 
+ pub(crate) fn model_control(
+@@ -1508,6 +1534,10 @@ pub(crate) fn respond_permission(
+     }
+     let item = lookup(&(group.to_owned(), actor.to_owned()))
+         .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "Actor is not running"))?;
++    if request.starts_with("codex-chat:") {
++        item.managed.require_generation(generation)?;
++        return super::codex_chat::respond(&item, request, allow);
++    }
+     super::block_on_managed(item.managed.respond_permission(generation, request, allow))
+ }
+ 
+diff --git a/crates/cccc-daemon/src/ops/local_headless/viewer_detach_tests.rs b/crates/cccc-daemon/src/ops/local_headless/viewer_detach_tests.rs
+index 02e7f19..caa39d2 100644
+--- a/crates/cccc-daemon/src/ops/local_headless/viewer_detach_tests.rs
++++ b/crates/cccc-daemon/src/ops/local_headless/viewer_detach_tests.rs
+@@ -112,6 +112,7 @@ async fn a_reaped_viewer_detaches_without_stopping_the_provider_job() {
+         stop_lock: Mutex::new(()),
+         startup_prompt: Mutex::new(None),
+         active_turn: Mutex::new(None),
++        codex_chat: Mutex::default(),
+         journal_private: Vec::new(),
+     });
+     sessions().write().expect("registry").insert(
+diff --git a/crates/cccc-daemon/src/ops/runtime_state.rs b/crates/cccc-daemon/src/ops/runtime_state.rs
+index 8bf75ff..80fca79 100644
+--- a/crates/cccc-daemon/src/ops/runtime_state.rs
++++ b/crates/cccc-daemon/src/ops/runtime_state.rs
+@@ -156,6 +156,10 @@ fn control(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
+             .map_err(OpError::io)?;
+             object(json!({"responded":true}))
+         }
++        "codex_replies" => object(
++            super::local_headless::codex_replies(&group.group_id, &actor_id, &generation)
++                .map_err(OpError::io)?,
++        ),
+         action @ ("list_models" | "set_model") => {
+             let model = if action == "set_model" {
+                 Some(required_arg(request, "model")?)
+diff --git a/crates/cccc-daemon/src/session_owner/backend.rs b/crates/cccc-daemon/src/session_owner/backend.rs
+index 531b893..27c525e 100644
+--- a/crates/cccc-daemon/src/session_owner/backend.rs
++++ b/crates/cccc-daemon/src/session_owner/backend.rs
+@@ -266,6 +266,7 @@ impl Backend {
+             Mutation::Stop { actor }
+             | Mutation::Permission { actor, .. }
+             | Mutation::Interaction { actor, .. }
++            | Mutation::CodexReplies { actor }
+             | Mutation::ModelControl { actor, .. }
+             | Mutation::CancelTurn { actor }
+             | Mutation::EnsureViewer { actor }
+@@ -440,6 +441,7 @@ impl Backend {
+             Mutation::Stop { actor }
+             | Mutation::Permission { actor, .. }
+             | Mutation::Interaction { actor, .. }
++            | Mutation::CodexReplies { actor }
+             | Mutation::ModelControl { actor, .. }
+             | Mutation::CancelTurn { actor }
+             | Mutation::EnsureViewer { actor }
+@@ -885,6 +887,9 @@ impl Backend {
+                 .map_err(io_failure)?;
+                 Ok(Value::Null)
+             }
++            Mutation::CodexReplies { actor } => local_headless::codex_replies(
++                &actor.group_id, &actor.actor_id, generation(&actor)?,
++            ).map_err(io_failure),
+             Mutation::ModelControl { actor, model, effort } => local_headless::model_control(
+                 &actor.group_id,
+                 &actor.actor_id,
+diff --git a/crates/cccc-daemon/src/session_owner/facade.rs b/crates/cccc-daemon/src/session_owner/facade.rs
+index 4fda5d9..5b3d491 100644
+--- a/crates/cccc-daemon/src/session_owner/facade.rs
++++ b/crates/cccc-daemon/src/session_owner/facade.rs
+@@ -300,6 +300,7 @@ pub(crate) fn control(
+             request_id,
+             reply,
+         },
++        Control::CodexReplies => Mutation::CodexReplies { actor: identity.clone() },
+         Control::ModelControl { model, effort } => Mutation::ModelControl {
+             actor: identity.clone(),
+             model,
+@@ -333,6 +334,7 @@ pub(crate) enum Control {
+         request_id: String,
+         reply: serde_json::Value,
+     },
++    CodexReplies,
+     ModelControl {
+         model: Option<String>,
+         effort: Option<String>,
+diff --git a/crates/cccc-daemon/src/session_owner/protocol.rs b/crates/cccc-daemon/src/session_owner/protocol.rs
+index 626ea91..c68cbe5 100644
+--- a/crates/cccc-daemon/src/session_owner/protocol.rs
++++ b/crates/cccc-daemon/src/session_owner/protocol.rs
+@@ -154,6 +154,7 @@ pub(super) enum Mutation {
+         request_id: String,
+         reply: Value,
+     },
++    CodexReplies { actor: ActorRef },
+     ModelControl {
+         actor: ActorRef,
+         model: Option<String>,
+diff --git a/crates/cccc-web/src/routes/headless.rs b/crates/cccc-web/src/routes/headless.rs
+index b58e8c7..ccbb736 100644
+--- a/crates/cccc-web/src/routes/headless.rs
++++ b/crates/cccc-web/src/routes/headless.rs
+@@ -53,23 +53,45 @@ pub fn routes() -> Router<AppState> {
+         )
+ }
+ 
++fn local_chat_operator(state: &AppState, principal: &Principal, group: &str) -> bool {
++    !state.web_mode.is_read_only()
++        && principal.is_admin && principal.allows(group)
++        && principal.user_id == "local" && principal.raw_token.is_empty()
++}
++
+ async fn control_state(
+     State(state): State<AppState>,
++    Extension(principal): Extension<Principal>,
+     Path((group_id, actor_id)): Path<(String, String)>,
+ ) -> ApiResult {
+-    call(
++    let mut response = call(
+         &state,
+         "headless_control_state",
+         object(json!({"group_id":group_id,"actor_id":actor_id,"by":"user"})),
+     )
+-    .await
++    .await?;
++    if !local_chat_operator(&state, &principal, &group_id)
++        && let Some(s) = response.0["result"]["state"].as_object_mut()
++    {
++        s.remove("codex_chat_revision");
++        if let Some(permissions) = s.get_mut("permissions").and_then(serde_json::Value::as_array_mut) {
++            permissions.retain(|p| !p["request_id"].as_str().is_some_and(|k| k.starts_with("codex-chat:")));
++        }
++    }
++    Ok(response)
+ }
+ 
+ async fn control(
+     State(state): State<AppState>,
++    Extension(principal): Extension<Principal>,
+     Path((group_id, actor_id)): Path<(String, String)>,
+     Json(body): Json<serde_json::Value>,
+ ) -> ApiResult {
++    if (body["action"].as_str().is_some_and(|a| a.trim()=="codex_replies")
++        || body["request_id"].as_str().is_some_and(|id| id.trim().starts_with("codex-chat:")))
++        && !local_chat_operator(&state, &principal, &group_id) {
++        return Err(crate::api::ApiError::forbidden("Local chat operator required"));
++    }
+     let mut args = crate::api::body_object(body)?;
+     args.insert("group_id".into(), json!(group_id));
+     args.insert("actor_id".into(), json!(actor_id));
+diff --git a/web/src/components/MessageBubble.tsx b/web/src/components/MessageBubble.tsx
+index d1fb4d1..a0c7c64 100644
+--- a/web/src/components/MessageBubble.tsx
++++ b/web/src/components/MessageBubble.tsx
+@@ -52,6 +52,7 @@ import { normalizeAvatarBadge } from "../utils/actorAvatarBadge";
+ import { formatEventLine, mayContainMarkdown } from "./messageBubble/helpers";
+ import { AgentStateTooltip } from "./messageBubble/AgentStateTooltip";
+ import { MessageContent } from "./messageBubble/MessageContent";
++import { CodexReplies } from "./messageBubble/CodexChat";
+ import { MessageBubbleBody } from "./messageBubble/MessageBubbleBody";
+ import { useMessageMentionTokens } from "./messageBubble/useMessageMentionTokens";
+ import { buildMessageCopyText } from "./messageBubble/messageCopyText";
+@@ -963,6 +964,7 @@ export const MessageBubble = memo(
+           </div>
+           {/* A message's delivery status sits under it; its actions are in its head. */}
+           {messageFooter}
++          {isUserMessage && !readOnly && ev.id && <CodexReplies eventId={ev.id} />}
+         </div>
+       </div>
+     );
+diff --git a/web/src/components/messageBubble/CodexChat.test.tsx b/web/src/components/messageBubble/CodexChat.test.tsx
+new file mode 100644
+index 0000000..9bd33d9
+--- /dev/null
++++ b/web/src/components/messageBubble/CodexChat.test.tsx
+@@ -0,0 +1,152 @@
++// @vitest-environment happy-dom
++import { act } from "react";
++import { createRoot } from "react-dom/client";
++import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
++import type { LedgerEvent } from "../../types";
++import { CodexChatRequests, CodexReplies, CodexReplyContext, useCodexChat } from "./CodexChat";
++
++const rpc = vi.hoisted(() => vi.fn());
++vi.mock("../../services/api/base", () => ({ apiJson: rpc }));
++vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
++
++const actor = { id: "manager", title: "Manager", runtime: "codex", running: true };
++function Harness({
++  group = "one",
++  enabled = true,
++  events = [],
++}: {
++  group?: string;
++  enabled?: boolean;
++  events?: LedgerEvent[];
++}) {
++  const chat = useCodexChat(
++    group,
++    [actor, { ...actor, id: "dsh", runtime: "deepseek" }],
++    events,
++    enabled,
++  );
++  return (
++    <CodexReplyContext.Provider value={chat.answers}>
++      <CodexReplies eventId="q" />
++      <CodexReplies eventId="other" />
++      <CodexChatRequests group={group} members={chat.members} reload={chat.reload} />
++    </CodexReplyContext.Provider>
++  );
++}
++
++const host = document.createElement("div");
++let root: ReturnType<typeof createRoot>;
++const state = {
++  generation: "gen",
++  running: true,
++  working: false,
++  permissions: [],
++  codex_chat_revision: 1,
++};
++const row = { event_id: "q", text: "<b>unposted</b>", completed_at: 1800000000 };
++beforeEach(() => {
++  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
++  rpc.mockReset();
++  document.body.append(host);
++  root = createRoot(host);
++});
++afterEach(async () => {
++  await act(async () => root.unmount());
++  host.remove();
++  vi.useRealTimers();
++});
++
++it("links a final only to its question, renders plain text, and removes it on a real reply", async () => {
++  rpc.mockImplementation(async (_: string, init: RequestInit) => ({
++    ok: true,
++    result: init.method === "POST" ? { replies: [row, row] } : { state },
++  }));
++  await act(async () => root.render(<Harness />));
++  expect(rpc).toHaveBeenCalledTimes(2);
++  expect(JSON.parse(rpc.mock.calls[1][1].body)).toEqual({
++    action: "codex_replies",
++    generation: "gen",
++  });
++  expect(host.querySelectorAll("[data-terminal-reply]")).toHaveLength(1);
++  expect(host.querySelector("b")).toBeNull();
++  expect(host.textContent).toContain(row.text);
++  expect(host.textContent).toContain("codexChat.preview");
++  const posted = { kind: "chat.message", by: "manager", data: { reply_to: "q" } };
++  await act(async () => root.render(<Harness events={[posted]} />));
++  expect(host.textContent).toBe("");
++  await act(async () => root.render(<Harness group="two" enabled={false} />));
++  expect(host.textContent).toBe("");
++  expect(rpc).toHaveBeenCalledTimes(2);
++});
++
++it.each([true, false])(
++  "only responds to the specific live request on click (%s)",
++  async (allow) => {
++    const request = {
++      kind: "permission",
++      title: "cccc_message_reply",
++      request_id: "codex-chat:one",
++      details: { to: ["user"], visibility: "group", text: "exact text" },
++    };
++    let answered = false;
++    const actions: object[] = [];
++    rpc.mockImplementation(async (_: string, init: RequestInit) => {
++      if (init.method === "POST") {
++        actions.push(JSON.parse(String(init.body)));
++        answered = true;
++        return { ok: true, result: {} };
++      }
++      return {
++        ok: true,
++        result: { state: { ...state, working: true, permissions: answered ? [] : [request] } },
++      };
++    });
++    await act(async () => root.render(<Harness />));
++    expect(actions).toHaveLength(0);
++    expect(host.textContent).toContain("user");
++    expect(host.textContent).toContain("exact text");
++    expect(host.textContent).toContain("visibilityGroup");
++    await act(async () => host.querySelectorAll("button")[allow ? 0 : 1].click());
++    expect(actions).toEqual([
++      { action: "permission", request_id: request.request_id, allow, generation: "gen" },
++    ]);
++    expect(host.querySelector("[data-codex-chat-request]")).toBeNull();
++  },
++);
++
++it("does not request previews in read-only mode or transfer them between groups", async () => {
++  await act(async () => root.render(<Harness enabled={false} />));
++  expect(rpc).not.toHaveBeenCalled();
++  rpc.mockImplementation(async (url: string, init: RequestInit) => {
++    if (url.includes("/two/")) return { ok: false };
++    return { ok: true, result: init.method === "POST" ? { replies: [row] } : { state } };
++  });
++  await act(async () => root.render(<Harness />));
++  expect(host.textContent).toContain(row.text);
++  await act(async () => root.render(<Harness group="two" />));
++  expect(host.textContent).toBe("");
++});
++
++it("refreshes at completion, with no transcript polling while the revision is stable", async () => {
++  vi.useFakeTimers();
++  let revision = 0;
++  let queries = 0;
++  rpc.mockImplementation(async (_: string, init: RequestInit) => {
++    if (init.method === "POST") {
++      queries++;
++      return { ok: true, result: { replies: revision ? [row] : [] } };
++    }
++    return { ok: true, result: { state: { ...state, codex_chat_revision: revision } } };
++  });
++  await act(async () => root.render(<Harness />));
++  await act(async () => {
++    await vi.advanceTimersByTimeAsync(3600);
++  });
++  expect(queries).toBe(1);
++  revision++;
++  await act(async () => {
++    await vi.advanceTimersByTimeAsync(3600);
++  });
++  expect(queries).toBe(2);
++  expect(host.textContent).toContain(row.text);
++});
+diff --git a/web/src/components/messageBubble/CodexChat.tsx b/web/src/components/messageBubble/CodexChat.tsx
+new file mode 100644
+index 0000000..d55d283
+--- /dev/null
++++ b/web/src/components/messageBubble/CodexChat.tsx
+@@ -0,0 +1,290 @@
++import { createContext, useContext, useEffect, useMemo, useState } from "react";
++import { useTranslation } from "react-i18next";
++import type { Actor, LedgerEvent } from "../../types";
++import { apiJson } from "../../services/api/base";
++import type { AcpPermission } from "../../services/api/codexVoice";
++import { Button } from "../ui/button";
++import { copyTextToClipboard } from "../../utils/copy";
++
++type Preview = { event_id: string; text: string; completed_at: number };
++type Control = {
++  generation: string;
++  running: boolean;
++  working: boolean;
++  permissions: AcpPermission[];
++  codex_chat_revision?: number;
++};
++type Member = {
++  id: string;
++  name: string;
++  generation: string;
++  requests: AcpPermission[];
++  replies: Preview[];
++};
++type Answer = Preview & { actor: string; name: string };
++type Answers = Map<string, Answer[]>;
++export const CodexReplyContext = createContext<Answers>(new Map());
++
++function controlUrl(group: string, actor: string) {
++  return `/api/v1/groups/${encodeURIComponent(group)}/actors/${encodeURIComponent(actor)}/headless/control`;
++}
++
++export function useCodexChat(
++  group: string,
++  actors: Actor[],
++  events: LedgerEvent[],
++  enabled: boolean,
++) {
++  const key = JSON.stringify([
++    group,
++    enabled,
++    actors
++      .filter(
++        (a) =>
++          (a.effective_runtime || a.runtime) === "codex" && a.running && !a.external_session_id,
++      )
++      .map((a) => [a.id, a.title || a.id, a.created_at, a.generation]),
++  ]);
++  const [view, setView] = useState<{ key: string; members: Member[] }>({ key: "", members: [] });
++  const [refresh, setRefresh] = useState(0);
++  useEffect(() => {
++    if (!enabled || !group) return;
++    const members: [string, string][] = JSON.parse(key)[2];
++    const abort = new AbortController();
++    const timers = members.map(([id, name]) => {
++      const url = controlUrl(group, id);
++      let previous = "";
++      let fetched = "";
++      let items: Preview[] = [];
++      let timer: ReturnType<typeof setTimeout>;
++      function update(member?: Member) {
++        const payload = JSON.stringify(member || null);
++        if (abort.signal.aborted || payload === previous) return;
++        previous = payload;
++        setView((old) => {
++          const rest = old.key === key ? old.members.filter((m) => m.id !== id) : [];
++          return { key, members: member ? [...rest, member] : rest };
++        });
++      }
++      async function poll() {
++        let delay = 3500;
++        try {
++          if (document.visibilityState === "hidden") return;
++          const result = await apiJson<{ state: Control | null }>(url, { signal: abort.signal });
++          const state = result.ok ? result.result.state : null;
++          if (!state?.running || state.codex_chat_revision == null) {
++            update();
++            return;
++          }
++          const generation = state.generation;
++          const revision = generation + "/" + state.codex_chat_revision;
++          const requests = state.permissions.filter((p) => p.request_id.startsWith("codex-chat:"));
++          if (state.working || requests.length) delay = 1100;
++          if (fetched !== revision && !state.working && !requests.length) {
++            const result = await apiJson<{ replies: Preview[] }>(url, {
++              method: "POST",
++              signal: abort.signal,
++              body: JSON.stringify({ action: "codex_replies", generation }),
++            });
++            if (result.ok) {
++              items = result.result.replies;
++              fetched = revision;
++            }
++          }
++          const replies = fetched.startsWith(generation + "/") ? items : [];
++          update({ id, name, generation, requests, replies });
++        } catch {
++          if (!abort.signal.aborted) update();
++        } finally {
++          if (!abort.signal.aborted) timer = setTimeout(() => void poll(), delay);
++        }
++      }
++      void poll();
++      return () => clearTimeout(timer);
++    });
++    return () => {
++      abort.abort();
++      timers.forEach((cancel) => cancel());
++    };
++  }, [key, group, enabled, refresh]);
++
++  return useMemo(() => {
++    const members = view.key === key ? view.members : [];
++    const answers: Answers = new Map();
++    const posted = new Set<string>();
++    for (const ev of events) {
++      const data = ev.data as Record<string, unknown> | undefined;
++      if (ev.kind === "chat.message" && data?.reply_to)
++        posted.add(JSON.stringify([ev.by, data.reply_to]));
++    }
++    for (const m of members) {
++      for (const item of m.replies) {
++        if (posted.has(JSON.stringify([m.id, item.event_id]))) continue;
++        const rows = answers.get(item.event_id) || [];
++        if (!rows.some((row) => row.actor === m.id)) {
++          rows.push({ ...item, actor: m.id, name: m.name });
++          answers.set(item.event_id, rows);
++        }
++      }
++    }
++    return { members, answers, reload: () => setRefresh((x) => x + 1) };
++  }, [view, key, events]);
++}
++
++export function CodexReplies({ eventId }: { eventId: string }) {
++  const { t } = useTranslation("chat");
++  const replies = useContext(CodexReplyContext).get(eventId);
++  const [copied, setCopied] = useState("");
++  if (!replies?.length) return null;
++  return (
++    <div className="mt-3 space-y-3" aria-live="polite">
++      {replies.map((row) => (
++        <section
++          key={row.actor}
++          data-terminal-reply={row.actor}
++          className="rounded-lg border border-[var(--glass-border-subtle)] bg-[var(--glass-bg-subtle)] px-3 py-2.5 text-left"
++        >
++          <header className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--color-text-muted)]">
++            <strong className="text-sm text-[var(--color-text-primary)]">{row.name}</strong>
++            <span>{t("codexChat.preview")}</span>
++            <time>
++              {new Date(row.completed_at * 1000).toLocaleTimeString([], {
++                hour: "2-digit",
++                minute: "2-digit",
++              })}
++            </time>
++            <button
++              type="button"
++              className="ms-auto underline underline-offset-2"
++              onClick={async () => {
++                if (await copyTextToClipboard(row.text)) setCopied(row.actor);
++              }}
++            >
++              {t(copied === row.actor ? "codexChat.copied" : "codexChat.copy")}
++            </button>
++          </header>
++          <div className="select-text whitespace-pre-wrap text-sm leading-relaxed text-[var(--color-text-primary)] [overflow-wrap:anywhere]">
++            {row.text}
++          </div>
++        </section>
++      ))}
++    </div>
++  );
++}
++
++export function CodexChatRequests({
++  group,
++  members,
++  reload,
++}: {
++  group: string;
++  members: Member[];
++  reload: () => void;
++}) {
++  const pending = members.flatMap((member) =>
++    member.requests.map((request) => ({ member, request })),
++  );
++  if (!pending.length) return null;
++  return (
++    <div className="max-h-[40dvh] shrink-0 space-y-2 overflow-auto px-3 py-2" aria-live="polite">
++      {pending.map(({ member, request }) => (
++        <ChatRequest
++          key={request.request_id}
++          group={group}
++          member={member}
++          request={request}
++          reload={reload}
++        />
++      ))}
++    </div>
++  );
++}
++
++function ChatRequest({
++  group,
++  member,
++  request,
++  reload,
++}: {
++  group: string;
++  member: Member;
++  request: AcpPermission;
++  reload: () => void;
++}) {
++  const { t } = useTranslation("chat");
++  const [busy, setBusy] = useState(false);
++  const [error, setError] = useState(false);
++  const args = (request.details || {}) as Record<string, unknown>;
++  const reply = request.title === "cccc_message_reply";
++  const audience =
++    Array.isArray(args.to) && args.to.length
++      ? args.to.join(", ")
++      : typeof args.to === "string" && args.to
++        ? args.to
++        : t(reply ? "codexChat.original" : "codexChat.default");
++  const visibility =
++    args.visibility === "group"
++      ? t("visibilityGroup")
++      : args.visibility === "private"
++        ? t("visibilityPrivate")
++        : t(reply ? "codexChat.inherit" : "codexChat.default");
++  async function decide(allow: boolean) {
++    if (busy) return;
++    setBusy(true);
++    try {
++      const result = await apiJson(controlUrl(group, member.id), {
++        method: "POST",
++        body: JSON.stringify({
++          action: "permission",
++          generation: member.generation,
++          request_id: request.request_id,
++          allow,
++        }),
++      });
++      if (!result.ok) throw new Error();
++      reload();
++    } catch {
++      setBusy(false);
++      setError(true);
++    }
++  }
++  return (
++    <section
++      data-codex-chat-request
++      className="rounded-lg border border-amber-500/40 px-3 py-2 text-sm"
++    >
++      <header className="flex flex-wrap items-center gap-2">
++        <strong>{t(reply ? "codexChat.reply" : "codexChat.send", { name: member.name })}</strong>
++        <span className="break-all text-xs text-[var(--color-text-muted)]">
++          → {audience} · {visibility}
++        </span>
++      </header>
++      <div className="my-2 max-h-32 select-text overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere]">
++        {String(args.text ?? "")}
++      </div>
++      <details className="text-xs text-[var(--color-text-muted)]">
++        <summary className="cursor-pointer">{t("codexChat.details")}</summary>
++        <pre className="whitespace-pre-wrap break-all">{JSON.stringify(args, null, 2)}</pre>
++      </details>
++      <div className="mt-2 flex flex-wrap items-center gap-2">
++        <Button type="button" size="sm" disabled={busy} onClick={() => void decide(true)}>
++          {t("codexChat.allow")}
++        </Button>
++        <Button
++          type="button"
++          size="sm"
++          variant="secondary"
++          disabled={busy}
++          onClick={() => void decide(false)}
++        >
++          {t("codexChat.deny")}
++        </Button>
++        {error ? (
++          <span role="alert" className="text-xs text-rose-600">
++            {t("codexChat.error")}
++          </span>
++        ) : null}
++      </div>
++    </section>
++  );
++}
+diff --git a/web/src/i18n/locales/en/chat.json b/web/src/i18n/locales/en/chat.json
+index 11b0d8c..ac86da3 100644
+--- a/web/src/i18n/locales/en/chat.json
++++ b/web/src/i18n/locales/en/chat.json
+@@ -1,4 +1,18 @@
+ {
++  "codexChat": {
++    "preview": "Terminal reply · Only visible to you, not posted",
++    "copy": "Copy",
++    "copied": "Copied",
++    "original": "Original sender",
++    "default": "Default routing",
++    "inherit": "Same visibility as original",
++    "reply": "{{name}} wants to reply",
++    "send": "{{name}} wants to send a message",
++    "details": "Review all arguments",
++    "allow": "Allow this message",
++    "deny": "Decline",
++    "error": "Could not confirm. Check the current session."
++  },
+   "visibilityLabel": "Message visibility",
+   "visibilityGroup": "Group",
+   "visibilityPrivate": "Private",
+diff --git a/web/src/i18n/locales/zh/chat.json b/web/src/i18n/locales/zh/chat.json
+index 79bceea..c087c63 100644
+--- a/web/src/i18n/locales/zh/chat.json
++++ b/web/src/i18n/locales/zh/chat.json
+@@ -1,4 +1,18 @@
+ {
++  "codexChat": {
++    "preview": "终端答复 · 仅你可见，未发到群里",
++    "copy": "复制",
++    "copied": "已复制",
++    "original": "原发送人",
++    "default": "按收件规则",
++    "inherit": "沿用原消息范围",
++    "reply": "{{name}} 想回复消息",
++    "send": "{{name}} 想发送消息",
++    "details": "查看完整发送内容",
++    "allow": "允许本次发送",
++    "deny": "拒绝",
++    "error": "未能确认，请检查当前会话。"
++  },
+   "visibilityLabel": "消息可见范围",
+   "visibilityGroup": "组内公开",
+   "visibilityPrivate": "私聊",
+diff --git a/web/src/pages/chat/ChatTab.tsx b/web/src/pages/chat/ChatTab.tsx
+index c516ef4..1d7e48f 100644
+--- a/web/src/pages/chat/ChatTab.tsx
++++ b/web/src/pages/chat/ChatTab.tsx
+@@ -27,6 +27,7 @@ import {
+ import { actorGenerationIdentity } from "../../utils/actorIdentity";
+ import { currentReplyAttention, sameTerminalNotice } from "../../utils/currentReplyErrors";
+ import { hasPendingActorSwitch } from "../../features/runtimeSwitch/runtimeSwitchState";
++import { CodexChatRequests, CodexReplyContext, useCodexChat } from "../../components/messageBubble/CodexChat";
+ import { VirtualMessageList } from "../../components/VirtualMessageList";
+ import type { MessageSearchProps } from "../../components/MessageSearch";
+ import { AttachmentLightbox } from "../../components/messageBubble/AttachmentLightbox";
+@@ -683,6 +684,9 @@ export function ChatTab({
+   const browserAdministrator = useUIStore(
+     (state) => state.isWebAdmin === true && !state.webReadOnly,
+   );
++  const codexChat = useCodexChat(
++    selectedGroupId, actors, liveWorkBucket?.events || chatMessages, !readOnly && browserAdministrator,
++  );
+   const showAppPermissionNotice = !readOnly && browserAdministrator && !!appPermissionHintStatus;
+   const dismissAppPermissionNotice = useCallback(() => {
+     setAppPermissionHintDismissed(true);
+@@ -1996,6 +2000,7 @@ export function ChatTab({
+                       <PendingReplyEditingContext.Provider value={updateInlineReplyFocus}>
+                         <LivePendingStatusContext.Provider value={livePendingStatuses}>
+                           <MessagePathContext.Provider value={messagePaths}>
++                            <CodexReplyContext.Provider value={codexChat.answers}>
+                             <VirtualMessageList
+                               messages={chatMessages}
+                               actors={actors}
+@@ -2097,6 +2102,7 @@ export function ChatTab({
+                               }
+                               onLoadMore={loadMoreHistory}
+                             />
++                            </CodexReplyContext.Provider>
+                           </MessagePathContext.Provider>
+                         </LivePendingStatusContext.Provider>
+                       </PendingReplyEditingContext.Provider>
+@@ -2249,6 +2255,7 @@ export function ChatTab({
+               ) : null}
+               {!readOnly && (
+                 <>
++                  <CodexChatRequests group={selectedGroupId} members={codexChat.members} reload={codexChat.reload} />
+                   {showAppPermissionNotice ? (
+                     <ChatGptAppPermissionNotice onDismiss={dismissAppPermissionNotice} />
+                   ) : null}

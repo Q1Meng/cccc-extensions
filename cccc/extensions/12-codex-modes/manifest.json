@@ -1,0 +1,25 @@
+{
+  "id": "12-codex-modes",
+  "title": "Codex 原生档位、持续模式与 Ultra 调度 Pi",
+  "version": "1.0.0",
+  "base": "0.4.91",
+  "requires": [
+    "10-model-ownership"
+  ],
+  "files": [
+    "crates/cccc-contracts/src/message_args.rs",
+    "crates/cccc-daemon/src/ops/codex_voice_analyst/live_models.rs",
+    "crates/cccc-daemon/src/ops/local_headless/team_assignment.rs",
+    "crates/cccc-daemon/src/ops/local_headless/team_effort.rs",
+    "crates/cccc-daemon/src/ops/local_headless/team_effort/ownership.rs",
+    "crates/cccc-daemon/src/ops/local_headless/team_effort/tests.rs",
+    "crates/cccc-daemon/src/ops/local_headless/team_effort/ultra.rs",
+    "crates/cccc-daemon/src/ops/magpie.rs",
+    "crates/cccc-mcp/src/mapping.rs",
+    "resources/mcp_tools.json",
+    "web/src/components/headless/LiveModelPicker.test.tsx",
+    "web/src/components/headless/LiveModelPicker.tsx",
+    "web/src/components/headless/liveModelCatalog.ts"
+  ],
+  "sha256": "f04cdb63e952c48f73b087eb4ff2cda58bc92178ed94c5107498bc6f2f28d559"
+}

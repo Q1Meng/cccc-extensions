@@ -1,0 +1,17 @@
+{
+  "id": "08-magpie-global",
+  "title": "Magpie 网关全局模型选择（Chet / 语音 Runtime）",
+  "version": "1.0.0",
+  "base": "0.4.91",
+  "requires": [
+    "03-magpie-catalog"
+  ],
+  "files": [
+    "crates/cccc-daemon/src/lib.rs",
+    "crates/cccc-web/src/routes/mod.rs",
+    "crates/cccc-web/src/routes/magpie_models.rs",
+    "web/src/components/modals/StructuredRuntimeSettingsFields.tsx",
+    "web/src/components/modals/MagpieGlobalModelPicker.tsx"
+  ],
+  "sha256": "584faf36ea4d9c68679404b33dcc5c546b54ed84f53e8b3f770e619527a394c2"
+}

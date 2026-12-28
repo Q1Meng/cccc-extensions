@@ -1,0 +1,31 @@
+# Runtime caches, snapshots & build artifacts
+cccc/sources/
+cccc/jobs/
+cccc/releases/
+cccc/target/
+cccc/selection.json
+logs/
+toolchain/
+**/node_modules/
+**/__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+
+# Magpie plugin runtime state & lock directories
+magpie/*/state/
+magpie/*/.refreshing
+magpie/*/*.tmp*
+
+# Task handoff runtime checkpoints
+plugins/cccc-task-handoff/.cccc-handoffs/
+
+# Compiled Windows desktop tray artifacts (build locally via Build-CCCC-Tray.ps1)
+desktop/windows-tray/*.exe
+desktop/windows-tray/*.ico
+
+# Local secrets & private overrides
+*.local.json
+keenable.json
+.env
+.env.*

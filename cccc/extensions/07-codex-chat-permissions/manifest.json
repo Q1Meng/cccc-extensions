@@ -1,0 +1,33 @@
+{
+  "id": "07-codex-chat-permissions",
+  "title": "Codex 成员发消息与回复权限",
+  "version": "1.0.0",
+  "base": "0.4.91",
+  "requires": [
+    "06-private-chat-records"
+  ],
+  "files": [
+    "crates/cccc-daemon/src/ops/local_headless/chat_permissions.rs",
+    "crates/cccc-daemon/src/ops/local_headless/chat_permissions/tests.rs",
+    "crates/cccc-daemon/src/ops/local_headless/codex_chat.rs",
+    "crates/cccc-daemon/src/ops/local_headless/mod.rs",
+    "crates/cccc-daemon/src/ops/local_headless/supervisor.rs",
+    "crates/cccc-daemon/src/ops/runtime_state.rs",
+    "crates/cccc-web/src/routes/headless.rs",
+    "web/src/components/AgentTab.dots.test.tsx",
+    "web/src/components/AgentTab.streamingIsolation.test.tsx",
+    "web/src/components/AgentTab.tsx",
+    "web/src/components/headless/CodexPermissions.test.tsx",
+    "web/src/components/headless/CodexPermissions.tsx",
+    "web/src/components/headless/LiveModelPicker.test.tsx",
+    "web/src/components/headless/LiveModelPicker.tsx",
+    "web/src/components/messageBubble/CodexChat.tsx",
+    "web/src/components/modals/ActorConfigModal.commandError.test.tsx",
+    "web/src/components/modals/ActorConfigModal.scope.test.tsx",
+    "web/src/components/modals/ActorConfigModal.tsx",
+    "web/src/components/modals/ActorConfigModal.webModel.test.tsx",
+    "web/src/i18n/locales/en/chat.json",
+    "web/src/i18n/locales/zh/chat.json"
+  ],
+  "sha256": "8cce3afaebe7d3eb01cae2c89d0bf51d23017b8c08249f52498f9e4a0a807079"
+}

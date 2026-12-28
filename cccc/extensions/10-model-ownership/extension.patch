@@ -1,0 +1,1601 @@
+diff --git a/crates/cccc-daemon/src/ops/actor_listing.rs b/crates/cccc-daemon/src/ops/actor_listing.rs
+index 962bda3..0311ec5 100644
+--- a/crates/cccc-daemon/src/ops/actor_listing.rs
++++ b/crates/cccc-daemon/src/ops/actor_listing.rs
+@@ -46,6 +46,9 @@ fn list_snapshot(
+             let status = actor_runtime_status::resolve(home, group, &actor);
+             let mut value = super::actor_runtime::actor_response(home, &group.group_id, &actor);
+             if let Some(object) = value.as_object_mut() {
++                if let Some(label) = super::local_headless::saved_model_label(home, group, &actor) {
++                    object.insert("model_label".into(), Value::String(label));
++                }
+                 if status.available {
+                     object.extend(runtime_session::listed_actor_fields(home, group, &actor));
+                     object.insert("running".into(), Value::Bool(status.running));
+diff --git a/crates/cccc-daemon/src/ops/local_headless/mod.rs b/crates/cccc-daemon/src/ops/local_headless/mod.rs
+index 40732c8..4ab68bb 100644
+--- a/crates/cccc-daemon/src/ops/local_headless/mod.rs
++++ b/crates/cccc-daemon/src/ops/local_headless/mod.rs
+@@ -29,6 +29,7 @@ pub(crate) use events::append as append_event;
+ pub(crate) use events::contains_dedupe as contains_event_dedupe;
+ pub(crate) use notice_gate::held_batch;
+ pub(super) use output::journal_private_values;
++pub(super) use team_effort::saved_model_label;
+ pub(crate) use supervisor::{legacy_codex_server, precheck_config};
+ pub(crate) use supervisor::{start_deepseek, submit_prepared};
+ 
+diff --git a/crates/cccc-daemon/src/ops/local_headless/supervisor.rs b/crates/cccc-daemon/src/ops/local_headless/supervisor.rs
+index 2b2799e..254f376 100644
+--- a/crates/cccc-daemon/src/ops/local_headless/supervisor.rs
++++ b/crates/cccc-daemon/src/ops/local_headless/supervisor.rs
+@@ -1450,6 +1450,7 @@ pub(crate) fn model_control(
+     generation: &str,
+     model: Option<&str>,
+     effort: Option<&str>,
++    intent: Option<&serde_json::Value>,
+ ) -> io::Result<serde_json::Value> {
+     if let Some(result) = crate::session_owner::control(
+         group,
+@@ -1458,6 +1459,7 @@ pub(crate) fn model_control(
+         crate::session_owner::Control::ModelControl {
+             model: model.map(str::to_owned),
+             effort: effort.map(str::to_owned),
++            intent: intent.cloned(),
+         },
+     )? {
+         return Ok(result);
+@@ -1465,6 +1467,7 @@ pub(crate) fn model_control(
+     let route = super::super::magpie::route(group, actor);
+     let Some(item) = lookup(&(group.to_owned(), actor.to_owned())) else {
+         if let Some(route) = route
++            && intent.is_none()
+             && cccc_runtime::status(group, actor)
+                 .is_ok_and(|s| s.running && s.started_at == generation)
+         {
+@@ -1499,7 +1502,7 @@ pub(crate) fn model_control(
+             "请等当前任务结束后再切换模型",
+         ));
+     }
+-    super::team_effort::picker(&item, model, effort)
++    super::team_effort::picker(&item, model, effort, intent)
+ }
+ 
+ pub(crate) fn respond_interaction(
+diff --git a/crates/cccc-daemon/src/ops/local_headless/team_assignment.rs b/crates/cccc-daemon/src/ops/local_headless/team_assignment.rs
+index 0070e5b..01bb9c9 100644
+--- a/crates/cccc-daemon/src/ops/local_headless/team_assignment.rs
++++ b/crates/cccc-daemon/src/ops/local_headless/team_assignment.rs
+@@ -11,7 +11,7 @@ pub(super) const LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+ 
+ pub(in crate::ops) fn valid_level(value: &Value) -> bool {
+     value.as_str().is_some_and(|s| LEVELS.contains(&s)
+-        || matches!(s, "retry" | "critical_review" | "blocked"))
++        || matches!(s, "retry" | "critical_review" | "restore_model" | "blocked"))
+ }
+ 
+ pub(in crate::ops) fn valid_key(value: &Value) -> bool {
+@@ -57,7 +57,7 @@ impl Policy {
+ 
+     pub fn instructions(&self) -> String {
+         let role = if self.leader() {
+-            "按任务难度给单个成员派工，用 cccc_message_send 或 cccc_message_reply，mode=send，to 只给一人。每个新任务分配唯一的短英文 effort_task 编号，后续沿用。task_effort 可选 low（常规批量、简单测试）、medium（局部）、high（核心开发与审计）、xhigh（复杂跨模块）、max（重大疑难）。核心审计交 reviewer，task_effort=critical_review。先约定验收标准。测试确实失败、审计驳回、成员报告 blocked 时，先核对证据，再在原任务上以 task_effort=retry 指出原因和修复方向，系统会按该成员实际档位自动升一级。连续两次返工仍不通过或已到顶时亲自裁决、调整方案或换人，不要循环派工。不得自动重放有副作用的操作。权限、取消、限流、网络及服务故障单独处理。"
++            "按任务难度给单个成员派工，用 cccc_message_send 或 cccc_message_reply，mode=send，to 只给一人。每个新任务分配唯一的短英文 effort_task 编号，后续沿用。task_effort 可选 low（常规批量、简单测试）、medium（局部）、high（核心开发与审计）、xhigh（复杂跨模块）、max（重大疑难）。核心审计交 reviewer，task_effort=critical_review。若确需切回用户上次选模前的原模型，请在直接派工中说明原因并加 task_effort=restore_model。换模型由用户决定，申请被拒绝或等待 60 秒未获同意时沿用用户选的模型继续工作。严禁自行修改用户选模或通过其他工具绕开确认。先约定验收标准。测试确实失败、审计驳回、成员报告 blocked 时，先核对证据，再在原任务上以 task_effort=retry 指出原因和修复方向，系统会按该成员实际档位自动升一级。连续两次返工仍不通过或已到顶时亲自裁决、调整方案或换人，不要循环派工。不得自动重放有副作用的操作。权限、取消、限流、网络及服务故障单独处理。"
+         } else {
+             "接到总工程师派工后，按验收标准核实。用 cccc_message_reply 回复原派工，mode=send，简报结论、改动、验证与风险。若确实验证不通过或思路受阻，回复时加 task_effort=blocked 并说明证据，请总工程师决定返工。权限、用户取消、网络、限流和服务异常不标为 blocked。"
+         };
+@@ -120,7 +120,7 @@ pub(in crate::ops) fn stamp(
+         if level == "blocked" || (level == "critical_review" && dest.review_model.is_none()) { return; }
+         if let Some(failure) = &parent
+             && failure.level == "blocked" && task.is_none_or(|id| id == failure.task)
+-            && !level.is_empty()
++            && !level.is_empty() && level != "restore_model"
+         {
+             level = "retry";
+             task = Some(&failure.task);
+diff --git a/crates/cccc-daemon/src/ops/local_headless/team_effort.rs b/crates/cccc-daemon/src/ops/local_headless/team_effort.rs
+index d3676f2..67b5a63 100644
+--- a/crates/cccc-daemon/src/ops/local_headless/team_effort.rs
++++ b/crates/cccc-daemon/src/ops/local_headless/team_effort.rs
+@@ -1,6 +1,8 @@
+ //! One managed turn at a time. Assignment admission shares the model picker's
+ //! startup lock. When both locks are needed always take active_turn before effort.
+ //! Never hold either while handing input to a provider.
++mod ownership;
++use ownership::{Action, Ownership};
+ use super::{Session, block_on_managed, team_assignment::{self, Assignment, LEVELS, Policy}};
+ use cccc_contracts::{Actor, Event};
+ use cccc_core::{GroupDoc, GroupStore, HomeLayout, fs};
+@@ -50,6 +52,7 @@ fn supported(catalog: &Value, model: &str, desired: &str, retry: bool) -> Option
+ pub(super) struct Scheduler {
+     policy: Policy,
+     baseline: Selection,
++    owner: Ownership,
+     current: Option<Selection>,
+     catalog: Value,
+     attempts: Vec<Attempt>,
+@@ -63,11 +66,13 @@ impl Scheduler {
+     pub fn load(home: &HomeLayout, group: &GroupDoc, actor: &Actor, prompt: &mut String) -> Option<Self> {
+         let policy = Policy::load(home, group, actor)?;
+         prompt.push_str(&policy.instructions());
+-        let baseline = Selection { model: policy.model.clone(), effort: policy.effort.clone() };
++        let owner = Ownership::load(home, &policy.binding);
++        let baseline = owner.baseline(&policy);
++        let manual = owner.manual();
+         let file = home.root().join("state/team-effort").join(format!("{}.history.json", policy.binding));
+         let attempts: Vec<Attempt> = fs::read_json(&file).unwrap_or_default();
+         Some(Self { policy, baseline, file, current: None, catalog: Value::Null,
+-            attempts, manual: false, pending: None, warning: false })
++            attempts, owner, manual, pending: None, warning: false })
+     }
+ 
+     fn observe(&mut self, result: &Value) {
+@@ -87,7 +92,8 @@ impl Scheduler {
+     }
+ 
+     fn reset(&mut self, session: &Session) {
+-        if self.manual || session.stopped.load(Ordering::Acquire) { return; }
++        if session.stopped.load(Ordering::Acquire) { return; }
++        if self.owner.invalid() { self.warning = true; return; }
+         let goal = self.baseline.clone();
+         for i in 0..3 {
+             match self.select(session, &goal) {
+@@ -101,20 +107,28 @@ impl Scheduler {
+         tracing::warn!(actor_id = %session.actor_id, "Could not confirm the team baseline. Retry before the next delivery");
+     }
+ 
+-    fn decide(&self, event: &Event, assignment: &Assignment) -> Option<Attempt> {
++    fn decide(&self, event: &Event, assignment: &Assignment, review: bool) -> Option<Attempt> {
+         let current_time = chrono::Utc::now().timestamp();
+         let recent = |a: &&Attempt| a.at >= current_time - 86400;
+-        if let Some(replay) = self.attempts.iter().rev().find(|a| a.event == event.id) {
++        if let Some(replay) = self.attempts.iter().rev().find(|a| a.event == event.id)
++            && replay.used.model == self.baseline.model && !self.manual
++        {
+             return Some(replay.clone());
+         }
++        if !review && (self.manual || assignment.level == "restore_model" || self.baseline.effort.is_none()) {
++            return Some(Attempt {
++                task: assignment.task.clone(), event: event.id.clone(), used: self.baseline.clone(),
++                reason: "pinned".into(), at: current_time,
++            });
++        }
+         let earlier = self.attempts.iter().rev().filter(recent)
+-            .find(|a| a.task == assignment.task);
++            .find(|a| a.task == assignment.task && a.used.model == self.baseline.model);
+         let mut model = &self.baseline.model;
+         let mut reason = "assigned";
+         let mut step = false;
+         let level = match assignment.level.as_str() {
+             "critical_review" => {
+-                model = self.policy.review_model.as_ref()?;
++                if review { model = self.policy.review_model.as_ref()?; }
+                 reason = "review";
+                 "high"
+             }
+@@ -122,9 +136,6 @@ impl Scheduler {
+                 reason = "retry";
+                 step = true;
+                 let last = earlier.map(|v| &v.used).unwrap_or(&self.baseline);
+-                if last.model != *model && self.policy.review_model.as_ref() == Some(&last.model) {
+-                    model = &last.model;
+-                }
+                 last.effort.as_deref()?
+             }
+             "blocked" if self.policy.leader() => { reason = "decision"; "max" }
+@@ -154,13 +165,25 @@ impl Scheduler {
+         let summarize = |a: &Attempt| json!({"effort":a.used.effort,"model":a.used.model,"reason":a.reason});
+         json!({
+             "model": self.baseline.model, "effort": self.baseline.effort,
+-            "manual": self.manual, "warning": self.warning,
++            "manual": self.manual, "warning": self.warning, "pinned":self.owner.pinned(),
++            "revision":self.owner.revision(),"approval":self.owner.proposal(),
+             "active": self.pending.as_ref().map(summarize),
+             "last": self.attempts.last().map(summarize),
+         })
+     }
+ }
+ 
++// The dock also needs the saved model before a live session is available.
++// Project it on reads only. Changing the launch command would affect resume.
++pub(in crate::ops) fn saved_model_label(home: &HomeLayout, group: &GroupDoc, actor: &Actor) -> Option<String> {
++    if actor.internal_kind.is_some() || !actor.external_session_id.is_empty() { return None; }
++    let key = super::chat_permissions::binding(group, actor);
++    let owner = Ownership::load(home, &key);
++    if !owner.pinned() || owner.invalid() { return None; }
++    let selected = owner.baseline(&Policy::load(home, group, actor)?);
++    cccc_core::actors::validate_model_label(&selected.model).ok().filter(|s| !s.is_empty())
++}
++
+ pub(super) fn control(item: &Session, model: Option<&str>, effort: Option<&str>) -> io::Result<Value> {
+     if let Some(route) = super::super::magpie::route(&item.group_id, &item.actor_id) {
+         block_on_managed(route.control(model, effort))
+@@ -185,23 +208,30 @@ pub(super) fn project(item: &Session, state: &mut Value) {
+     }
+ }
+ 
+-pub(super) fn picker(item: &Session, model: Option<&str>, effort: Option<&str>) -> io::Result<Value> {
++pub(super) fn picker(item: &Session, model: Option<&str>, effort: Option<&str>, intent: Option<&Value>) -> io::Result<Value> {
+     let mut slot = item.effort.lock().map_err(|_| super::poisoned())?;
+     let Some(s) = slot.as_mut() else {
+         drop(slot);
++        if intent.is_some() { return Err(io::Error::other("此成员的调度状态已改变，请刷新")); }
+         return control(item, model, effort);
+     };
++    if let Some(answer) = intent.filter(|v| v.get("decision").is_some()) {
++        return s.owner.respond(answer);
++    }
+     if model.is_some() && s.pending.is_some() {
+         return Err(io::Error::new(io::ErrorKind::WouldBlock, "请等本轮任务结束"));
+     }
+-    let mut result = control(item, model, effort)?;
+-    s.observe(&result);
+-    if model.is_some() {
+-        // An explicit selection holds for this session. Selecting the
+-        // configured default again hands scheduling back to the foreman.
+-        s.manual = s.current.as_ref() != Some(&s.baseline);
+-        s.warning = false;
+-    }
++    let mut result = if let Some(model) = model {
++        if intent.and_then(|v| v["revision"].as_str()) != Some(s.owner.revision()) {
++            return Err(io::Error::other("模型设置已改变，请刷新后重新确认"));
++        }
++        let auto = intent.is_some_and(|v| v["auto"] == true);
++        s.commit(item, &Selection { model: model.into(), effort: effort.map(str::to_owned) }, auto)?
++    } else {
++        let fresh = control(item, None, None)?;
++        s.observe(&fresh);
++        fresh
++    };
+     result["team_effort"] = s.view();
+     Ok(result)
+ }
+@@ -244,7 +274,7 @@ pub(super) fn submit(
+         let current_group = GroupStore::new(item.home.clone())
+             .and_then(|store| store.load(&item.group_id)).ok();
+         let Some(group) = current_group.as_ref().filter(|fresh|
+-            !s.manual && fresh.generation == group.generation
++            fresh.generation == group.generation
+             && fresh.created_at == group.created_at && fresh.group_id == group.group_id
+             && s.policy.matches(fresh, actor)
+             && cccc_core::actors::find(fresh, &actor.id)
+@@ -255,20 +285,43 @@ pub(super) fn submit(
+             return send(prepared);
+         };
+         if s.warning || s.current.as_ref() != Some(&s.baseline) { s.reset(item); }
+-        let next = if let [event] = events && s.baseline.effort.is_some() {
++        // Fail closed when a confirmed personal model is unavailable.
++        // Do not silently submit a user's request to a fallback provider.
++        if s.owner.pinned() && s.current.as_ref() != Some(&s.baseline) { return false; }
++        let next = if let [event] = events {
+             team_assignment::received(&s.policy, group, actor, event)
+                 .or_else(|| major_decision(&s.policy, group, event))
+                 .map(|assignment| (event, assignment))
+         } else { None };
+         if let Some((event, assignment)) = next {
+-            let mut planned = s.decide(event, &assignment);
++            let review = match s.authorize(event, &assignment) {
++                Action::Wait => return false,
++                Action::Keep => false,
++                Action::Review => true,
++                Action::Restore(target) => {
++                    if s.commit(item, &target, !s.manual).is_err() {
++                        if s.current.as_ref() != Some(&s.baseline) { return false; }
++                        input.push_str("\n\n[选模] 原模型未获客户端确认。本次沿用用户选择。");
++                        s.warning = true;
++                    }
++                    false
++                }
++            };
++            let mut planned = s.decide(event, &assignment, review);
+             if planned.is_none() && let Ok(fresh) = control(item, None, None) {
+                 s.observe(&fresh);
+-                planned = s.decide(event, &assignment);
++                planned = s.decide(event, &assignment, review);
+             }
+-            if let Some(plan) = planned && s.select(item, &plan.used).is_ok() {
++            if let Some(plan) = planned
++                && (plan.used.model == s.baseline.model || (review && plan.reason == "review"))
++                && s.select(item, &plan.used).is_ok()
++            {
+                 let label = plan.used.effort.as_deref().unwrap_or_default();
+-                input.push_str(&format!("\n\n[本轮调度] 任务 {}，实际思考档位 {label}。", plan.task));
++                input.push_str(&format!("\n\n[本轮调度] 任务 {}，模型 {}，实际思考档位 {}。", plan.task, plan.used.model,
++                    if label.is_empty() { "跟随客户端" } else { label }));
++                if !review && assignment.level == "critical_review" {
++                    input.push_str("请用用户指定的当前模型完成本次审计。");
++                }
+                 if plan.reason == "ceiling" {
+                     input.push_str("已到该模型最高档，若仍未解决请交由总工程师裁决。");
+                 }
+@@ -280,6 +333,8 @@ pub(super) fn submit(
+             } else {
+                 s.reset(item);
+                 s.warning = true;
++                if s.owner.pinned() && s.current.as_ref() != Some(&s.baseline) { return false; }
++                s.owner.finish();
+                 input.push_str("\n\n[本轮调度] 无法确认请求的档位，请按实际能力处理，在回报中注明。");
+                 None
+             }
+@@ -290,6 +345,7 @@ pub(super) fn submit(
+         && let Some(s) = slot.as_mut()
+     {
+         if accepted {
++            s.owner.finish();
+             s.remember(&plan);
+         } else if s.pending.take().is_some() {
+             // Admission failed. No retry count is consumed by a busy provider.
+diff --git a/crates/cccc-daemon/src/ops/local_headless/team_effort/ownership.rs b/crates/cccc-daemon/src/ops/local_headless/team_effort/ownership.rs
+new file mode 100644
+index 0000000..17ba164
+--- /dev/null
++++ b/crates/cccc-daemon/src/ops/local_headless/team_effort/ownership.rs
+@@ -0,0 +1,241 @@
++//! A user pick and a one-turn approval are deliberately separate.
++//! Persist only confirmed preferences, never a pending or granted approval.
++use super::*;
++use std::{path::Path, time::Instant};
++
++const WAIT: Duration = Duration::from_secs(60);
++
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Pick {
++    binding: String,
++    revision: String,
++    selected: Selection,
++    previous: Option<Selection>,
++    auto_effort: bool,
++}
++
++struct Question {
++    id: String,
++    event: String,
++    revision: String,
++    target: Selection,
++    temporary: bool,
++    deadline: Instant,
++    expires: i64,
++    answer: Option<bool>,
++}
++
++pub(super) struct Ownership {
++    path: PathBuf,
++    pick: Option<Pick>,
++    invalid: bool,
++    question: Option<Question>,
++}
++
++fn stale() -> io::Error {
++    io::Error::other("申请已过期、已处理或选模已改变，请刷新")
++}
++
++fn read(path: &Path, binding: &str) -> io::Result<Option<Pick>> {
++    match fs::read_json::<Pick>(path) {
++        Ok(p) if p.binding == binding && !p.revision.is_empty() && !p.selected.model.is_empty() => Ok(Some(p)),
++        Ok(_) => Err(stale()),
++        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
++        Err(e) => Err(e),
++    }
++}
++
++impl Ownership {
++    pub(super) fn load(home: &HomeLayout, binding: &str) -> Self {
++        let path = home.root().join("state/team-effort").join(format!("{binding}.choice.json"));
++        let stored = read(&path, binding);
++        Self { path, invalid: stored.is_err(), pick: stored.ok().flatten(), question: None }
++    }
++
++    pub(super) fn baseline(&self, policy: &Policy) -> Selection {
++        self.pick.as_ref().map(|p| p.selected.clone()).unwrap_or_else(|| Selection {
++            model: policy.model.clone(), effort: policy.effort.clone()
++        })
++    }
++
++    pub(super) fn manual(&self) -> bool {
++        self.pick.as_ref().is_some_and(|p| !p.auto_effort)
++    }
++
++    pub(super) fn revision(&self) -> &str {
++        self.pick.as_ref().map_or("initial", |p| p.revision.as_str())
++    }
++
++    pub(super) fn pinned(&self) -> bool { self.pick.is_some() || self.invalid }
++
++    pub(super) fn invalid(&self) -> bool { self.invalid }
++
++    pub(super) fn proposal(&self) -> Option<Value> {
++        let q = self.question.as_ref()?;
++        (q.answer.is_none() && Instant::now() < q.deadline && q.revision == self.revision()).then(|| {
++            json!({"id":q.id,"target":q.target.model,"temporary":q.temporary,"expires":q.expires})
++        })
++    }
++
++    pub(super) fn respond(&mut self, decision: &Value) -> io::Result<Value> {
++        let id = decision["decision"].as_str().ok_or_else(stale)?;
++        let allow = decision["allow"].as_bool().ok_or_else(stale)?;
++        let revision = self.revision().to_owned();
++        let q = self.question.as_mut().ok_or_else(stale)?;
++        if id != q.id || q.answer.is_some() || Instant::now() >= q.deadline || q.revision != revision {
++            return Err(stale());
++        }
++        q.answer = Some(allow);
++        Ok(json!({"responded":true,"allow":allow}))
++    }
++
++    pub(super) fn finish(&mut self) { self.question = None; }
++}
++
++pub(super) enum Action {
++    Wait,
++    Keep,
++    Review,
++    Restore(Selection),
++}
++
++impl Scheduler {
++    // Replayed deliveries must never gain a second authorization or promote
++    // yesterday's temporary model to a new permanent choice.
++    pub(super) fn authorize(&mut self, event: &Event, assignment: &Assignment) -> Action {
++        if self.attempts.iter().any(|a| a.event == event.id) { return Action::Keep; }
++        let temporary = assignment.level == "critical_review";
++        let target = if temporary {
++            let Some(m) = self.policy.review_model.clone() else { return Action::Keep };
++            Selection { model: m, effort: Some("high".into()) }
++        } else if assignment.level == "restore_model" {
++            self.owner.pick.as_ref().and_then(|p| p.previous.clone()).unwrap_or_else(|| Selection {
++                model: self.policy.model.clone(), effort: self.policy.effort.clone(),
++            })
++        } else { return Action::Keep };
++        if target.model == self.baseline.model { return Action::Keep; }
++        let revision = self.owner.revision().to_owned();
++        if let Some(q) = &self.owner.question && q.event == event.id {
++            if q.revision != revision || q.target != target || q.temporary != temporary {
++                return Action::Keep;
++            }
++            return match q.answer {
++                Some(true) if temporary => Action::Review,
++                Some(true) => Action::Restore(target),
++                Some(false) => Action::Keep,
++                None if Instant::now() >= q.deadline => Action::Keep,
++                None => Action::Wait,
++            };
++        }
++        self.owner.question = Some(Question {
++            id: uuid::Uuid::new_v4().simple().to_string(),
++            event: event.id.clone(), target, revision, temporary,
++            deadline: Instant::now() + WAIT,
++            expires: chrono::Utc::now().timestamp_millis() + WAIT.as_millis() as i64,
++            answer: None,
++        });
++        Action::Wait
++    }
++
++    pub(super) fn save_choice(&mut self, selected: Selection, auto: bool) -> io::Result<()> {
++        let previous = if selected.model != self.baseline.model {
++            Some(self.baseline.clone())
++        } else {
++            self.owner.pick.as_ref().and_then(|p| p.previous.clone())
++        };
++        let pick = Pick {
++            binding: self.policy.binding.clone(),
++            revision: uuid::Uuid::new_v4().simple().to_string(),
++            selected: selected.clone(), previous, auto_effort: auto,
++        };
++        let path = &self.owner.path;
++        fs::with_exclusive_lock(&path.with_extension("lock"), || {
++            if read(path, &pick.binding)? != self.owner.pick { return Err(stale()); }
++            fs::write_json_committed(path, &pick)
++        })?;
++        self.baseline = selected;
++        self.manual = !auto;
++        self.owner.pick = Some(pick);
++        self.warning = false;
++        Ok(())
++    }
++
++    // The picker and an approved permanent restoration share the same
++    // confirmation and persistence boundary. Roll back partial Pi writes.
++    pub(super) fn commit(&mut self, item: &Session, target: &Selection, auto: bool) -> io::Result<Value> {
++        let result = (|| {
++            let catalog = control(item, Some(&target.model), target.effort.as_deref())?;
++            let actual = Selection::read(&catalog).ok_or_else(stale)?;
++            if actual.model != target.model || (target.effort.is_some() && actual.effort != target.effort) {
++                return Err(io::Error::other("成员没有确认所选模型或强度"));
++            }
++            self.save_choice(actual, auto)?;
++            self.observe(&catalog);
++            Ok(catalog)
++        })();
++        if result.is_err() {
++            self.current = None;
++            self.reset(item);
++        }
++        result
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use super::super::tests::{scheduler, team, dispatch};
++    use super::super::super::team_assignment::received;
++
++    #[test]
++    fn user_pick_survives_restart_and_consent_is_bound_to_the_exact_selection() {
++        let (_dir,home,group) = team();
++        let mut s = scheduler(&home,&group,1);
++        let original = s.baseline.clone();
++        let chosen = Selection { model:"workbuddy/kimi-k3.2-flash".into(), effort:Some("high".into()) };
++        s.save_choice(chosen.clone(), true).unwrap();
++        let mut s = scheduler(&home,&group,1);
++        assert_eq!(s.baseline, chosen);
++        assert!(!s.manual);
++        let event = dispatch(&home,&group,"lead","worker",json!({"task_effort":"restore_model","effort_task":"job"}));
++        let plan = received(&s.policy, &group, &group.actors[1], &event).unwrap();
++        assert!(matches!(s.authorize(&event,&plan),Action::Wait));
++        let prompt = s.owner.proposal().unwrap();
++        assert_eq!(prompt["target"], original.model);
++        assert!(s.owner.respond(&json!({"decision":"other","allow":true})).is_err());
++        let reply = json!({"decision":prompt["id"],"allow":true});
++        s.owner.respond(&reply).unwrap();
++        assert!(s.owner.respond(&reply).is_err());
++        assert!(matches!(s.authorize(&event,&plan),Action::Restore(target) if target==original));
++        s.save_choice(chosen.clone(),false).unwrap();
++        assert!(matches!(s.authorize(&event,&plan),Action::Keep));
++        let mut next=scheduler(&home,&group,1);
++        assert!(next.manual);
++        assert_eq!(next.baseline,chosen);
++        assert!(next.owner.respond(&reply).is_err());
++    }
++
++    #[test]
++    fn unanswered_or_rejected_requests_keep_the_manual_route() {
++        let (_dir,home,group) = team();
++        let mut s = scheduler(&home,&group,1);
++        let chosen = Selection { model:"workbuddy/kimi-k3.2-flash".into(), effort:Some("high".into()) };
++        s.save_choice(chosen.clone(),true).unwrap();
++        for level in ["restore_model","critical_review"] {
++            for expire in [true,false] {
++                let event=dispatch(&home,&group,"lead","worker",json!({"task_effort":level}));
++                let plan=received(&s.policy,&group,&group.actors[1],&event).unwrap();
++                assert!(matches!(s.authorize(&event,&plan),Action::Wait));
++                let id=s.owner.proposal().unwrap()["id"].clone();
++                let reply=json!({"decision":id,"allow":false});
++                if expire { s.owner.question.as_mut().unwrap().deadline=Instant::now(); }
++                else { s.owner.respond(&reply).unwrap(); }
++                assert!(s.owner.respond(&json!({"decision":id,"allow":true})).is_err());
++                assert!(s.owner.proposal().is_none());
++                assert!(matches!(s.authorize(&event,&plan),Action::Keep));
++                assert_eq!(s.baseline,chosen);
++            }
++        }
++    }
++}
+diff --git a/crates/cccc-daemon/src/ops/local_headless/team_effort/tests.rs b/crates/cccc-daemon/src/ops/local_headless/team_effort/tests.rs
+index 720d504..8443cc7 100644
+--- a/crates/cccc-daemon/src/ops/local_headless/team_effort/tests.rs
++++ b/crates/cccc-daemon/src/ops/local_headless/team_effort/tests.rs
+@@ -2,7 +2,7 @@ use super::*;
+ use super::super::{chat_permissions::binding, team_assignment::{received, stamp}};
+ use cccc_core::{GroupStore, ledger};
+ 
+-fn team() -> (tempfile::TempDir, HomeLayout, GroupDoc) {
++pub(super) fn team() -> (tempfile::TempDir, HomeLayout, GroupDoc) {
+     let dir = tempfile::tempdir().unwrap();
+     let home = HomeLayout::from_path(dir.path()).unwrap();
+     let mut group = GroupStore::new(home.clone()).unwrap().create("team", "").unwrap();
+@@ -22,7 +22,7 @@ fn team() -> (tempfile::TempDir, HomeLayout, GroupDoc) {
+     (dir,home,group)
+ }
+ 
+-fn scheduler(home: &HomeLayout, group: &GroupDoc, idx: usize) -> Scheduler {
++pub(super) fn scheduler(home: &HomeLayout, group: &GroupDoc, idx: usize) -> Scheduler {
+     let mut prompt = String::new();
+     let mut s = Scheduler::load(home, group, &group.actors[idx], &mut prompt).unwrap();
+     assert!(prompt.contains("test skills"));
+@@ -34,7 +34,7 @@ fn scheduler(home: &HomeLayout, group: &GroupDoc, idx: usize) -> Scheduler {
+     s
+ }
+ 
+-fn dispatch(home: &HomeLayout, group: &GroupDoc, sender: &str, to: &str, extras: Value) -> Event {
++pub(super) fn dispatch(home: &HomeLayout, group: &GroupDoc, sender: &str, to: &str, extras: Value) -> Event {
+     let mut event = Event::new("chat.message", &group.group_id);
+     event.by = sender.to_owned();
+     event.data = json!({"to":[to],"message_mode":"send","text":"test","visibility":"private"})
+@@ -46,7 +46,22 @@ fn dispatch(home: &HomeLayout, group: &GroupDoc, sender: &str, to: &str, extras:
+ 
+ fn work(s: &Scheduler, group: &GroupDoc, event: &Event) -> Attempt {
+     let a = received(&s.policy, group, &group.actors[1], event).unwrap();
+-    s.decide(event, &a).unwrap()
++    s.decide(event, &a, a.level == "critical_review").unwrap()
++}
++
++#[test]
++fn dock_shows_the_saved_model_only_for_the_original_member() {
++    let (_dir, home, mut group) = team();
++    group.actors[1].model_label = "old-launch-model".into();
++    let mut s = scheduler(&home, &group, 1);
++    assert_eq!(saved_model_label(&home, &group, &group.actors[1]), None);
++    let chosen = Selection { model: "workbuddy/kimi-k3.2-flash".into(), effort: Some("high".into()) };
++    s.save_choice(chosen.clone(), true).unwrap();
++    assert_eq!(saved_model_label(&home, &group, &group.actors[1]), Some(chosen.model));
++    assert_eq!(group.actors[1].model_label, "old-launch-model");
++    assert_eq!(saved_model_label(&home, &group, &group.actors[2]), None);
++    group.actors[1].generation = "replacement".into();
++    assert_eq!(saved_model_label(&home, &group, &group.actors[1]), None);
+ }
+ 
+ #[test]
+@@ -74,7 +89,7 @@ fn retry_skips_unsupported_levels_is_per_task_and_survives_restarts() {
+ }
+ 
+ #[test]
+-fn critical_review_is_temporary_and_rework_uses_its_own_route() {
++fn approved_review_is_temporary_and_rework_does_not_reuse_approval() {
+     let (_dir,home,group) = team();
+     let mut s = scheduler(&home,&group,1);
+     let send = |level| dispatch(&home,&group,"lead","worker",json!({"effort_task":"a","task_effort":level}));
+@@ -83,8 +98,8 @@ fn critical_review_is_temporary_and_rework_uses_its_own_route() {
+     assert_eq!(review.used.effort.as_deref(),Some("high"));
+     s.remember(&review);
+     let retry = work(&s,&group,&send("retry"));
+-    assert_eq!(retry.used.model,"sol");
+-    assert_eq!(retry.used.effort.as_deref(),Some("xhigh"));
++    assert_eq!(retry.used.model,"small");
++    assert_eq!(retry.used.effort.as_deref(),Some("high"));
+     assert_eq!(s.baseline.model,"small");
+     assert_eq!(work(&s,&group,&send("high")).used.model,"small");
+ }
+@@ -102,7 +117,7 @@ fn verified_failure_is_a_decision_for_the_lead_and_upgrades_the_returned_work()
+     let failure = blocked("worker");
+     ledger::append(&file,&failure).unwrap();
+     let plan = received(&lead.policy,&group,&group.actors[0],&failure).unwrap();
+-    assert_eq!(lead.decide(&failure,&plan).unwrap().used.effort.as_deref(),Some("max"));
++    assert_eq!(lead.decide(&failure,&plan,false).unwrap().used.effort.as_deref(),Some("max"));
+     assert!(received(&lead.policy,&group,&group.actors[0],&blocked("third")).is_none());
+     let next = dispatch(&home,&group,"lead","worker",json!({"reply_to":failure.id,"task_effort":"low"}));
+     let upgraded = work(&s,&group,&next);
+diff --git a/crates/cccc-daemon/src/ops/runtime_state.rs b/crates/cccc-daemon/src/ops/runtime_state.rs
+index 4eee3dc..16b43c9 100644
+--- a/crates/cccc-daemon/src/ops/runtime_state.rs
++++ b/crates/cccc-daemon/src/ops/runtime_state.rs
+@@ -163,6 +163,15 @@ fn control(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
+             super::local_headless::codex_replies(&group.group_id, &actor_id, &generation)
+                 .map_err(OpError::io)?,
+         ),
++        "team_model_decision" => {
++            let request_id = required_arg(request, "request_id")?;
++            let allow = request.args.get("allow").and_then(Value::as_bool)
++                .ok_or_else(|| OpError::new("invalid_args", "allow must be a boolean"))?;
++            let decision = json!({"decision":request_id, "allow":allow});
++            object(super::local_headless::model_control(
++                &group.group_id, &actor_id, &generation, None, None, Some(&decision),
++            ).map_err(OpError::io)?)
++        }
+         action @ ("list_models" | "set_model") => {
+             let model = if action == "set_model" {
+                 Some(required_arg(request, "model")?)
+@@ -174,12 +183,21 @@ fn control(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
+                 Some(Value::String(s)) if model.is_some() && !s.is_empty() && s.len() <= 32 => Some(s.as_str()),
+                 _ => return Err(OpError::new("invalid_args", "Invalid reasoning effort")),
+             };
++            let intent = if model.is_some()
++                && (request.args.contains_key("model_revision") || request.args.contains_key("auto_effort"))
++            {
++                let revision = required_arg(request, "model_revision")?;
++                let auto = request.args.get("auto_effort").and_then(Value::as_bool)
++                    .ok_or_else(|| OpError::new("invalid_args", "auto_effort must be a boolean"))?;
++                Some(json!({"revision":revision,"auto":auto}))
++            } else { None };
+             let mut catalog = super::local_headless::model_control(
+                 &group.group_id,
+                 &actor_id,
+                 &generation,
+                 model.as_deref(),
+                 effort,
++                intent.as_ref(),
+             )
+             .map_err(OpError::io)?;
+             if let Some(expected) = effort
+diff --git a/crates/cccc-daemon/src/session_owner/backend.rs b/crates/cccc-daemon/src/session_owner/backend.rs
+index 27c525e..88dfffd 100644
+--- a/crates/cccc-daemon/src/session_owner/backend.rs
++++ b/crates/cccc-daemon/src/session_owner/backend.rs
+@@ -890,12 +890,13 @@ impl Backend {
+             Mutation::CodexReplies { actor } => local_headless::codex_replies(
+                 &actor.group_id, &actor.actor_id, generation(&actor)?,
+             ).map_err(io_failure),
+-            Mutation::ModelControl { actor, model, effort } => local_headless::model_control(
++            Mutation::ModelControl { actor, model, effort, intent } => local_headless::model_control(
+                 &actor.group_id,
+                 &actor.actor_id,
+                 generation(&actor)?,
+                 model.as_deref(),
+                 effort.as_deref(),
++                intent.as_ref(),
+             )
+             .map_err(io_failure),
+             Mutation::CancelTurn { actor } => {
+diff --git a/crates/cccc-daemon/src/session_owner/facade.rs b/crates/cccc-daemon/src/session_owner/facade.rs
+index 5b3d491..7092728 100644
+--- a/crates/cccc-daemon/src/session_owner/facade.rs
++++ b/crates/cccc-daemon/src/session_owner/facade.rs
+@@ -301,10 +301,11 @@ pub(crate) fn control(
+             reply,
+         },
+         Control::CodexReplies => Mutation::CodexReplies { actor: identity.clone() },
+-        Control::ModelControl { model, effort } => Mutation::ModelControl {
++        Control::ModelControl { model, effort, intent } => Mutation::ModelControl {
+             actor: identity.clone(),
+             model,
+             effort,
++            intent,
+         },
+         Control::CancelTurn => Mutation::CancelTurn {
+             actor: identity.clone(),
+@@ -338,6 +339,7 @@ pub(crate) enum Control {
+     ModelControl {
+         model: Option<String>,
+         effort: Option<String>,
++        intent: Option<serde_json::Value>,
+     },
+     CancelTurn,
+     EnsureViewer,
+diff --git a/crates/cccc-daemon/src/session_owner/protocol.rs b/crates/cccc-daemon/src/session_owner/protocol.rs
+index c68cbe5..c486b7e 100644
+--- a/crates/cccc-daemon/src/session_owner/protocol.rs
++++ b/crates/cccc-daemon/src/session_owner/protocol.rs
+@@ -160,6 +160,8 @@ pub(super) enum Mutation {
+         model: Option<String>,
+         #[serde(default, skip_serializing_if = "Option::is_none")]
+         effort: Option<String>,
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        intent: Option<Value>,
+     },
+     CancelTurn {
+         actor: ActorRef,
+diff --git a/crates/cccc-web/src/routes/headless.rs b/crates/cccc-web/src/routes/headless.rs
+index 2fd9ea2..1c43289 100644
+--- a/crates/cccc-web/src/routes/headless.rs
++++ b/crates/cccc-web/src/routes/headless.rs
+@@ -74,6 +74,9 @@ async fn control_state(
+         && let Some(s) = response.0["result"]["state"].as_object_mut()
+     {
+         s.remove("codex_chat_revision");
++        if let Some(team) = s.get_mut("team_effort").and_then(serde_json::Value::as_object_mut) {
++            team.remove("approval");
++        }
+         if let Some(permissions) = s.get_mut("permissions").and_then(serde_json::Value::as_array_mut) {
+             permissions.retain(|p| !p["request_id"].as_str().is_some_and(|k| k.starts_with("codex-chat:")));
+         }
+@@ -88,7 +91,8 @@ async fn control(
+     Json(body): Json<serde_json::Value>,
+ ) -> ApiResult {
+     if (body["action"].as_str().is_some_and(|a| matches!(a.trim(),
+-            "codex_replies" | "codex_chat_policy" | "set_codex_chat_policy"))
++            "codex_replies" | "codex_chat_policy" | "set_codex_chat_policy" | "team_model_decision"))
++        || body.get("model_revision").is_some() || body.get("auto_effort").is_some()
+         || body["request_id"].as_str().is_some_and(|id| id.trim().starts_with("codex-chat:")))
+         && !local_chat_operator(&state, &principal, &group_id) {
+         return Err(crate::api::ApiError::forbidden("Local chat operator required"));
+@@ -97,7 +101,14 @@ async fn control(
+     args.insert("group_id".into(), json!(group_id));
+     args.insert("actor_id".into(), json!(actor_id));
+     args.insert("by".into(), json!("user"));
+-    call(&state, "headless_control", args).await
++    let mut response = call(&state, "headless_control", args).await?;
++    if !local_chat_operator(&state, &principal, &group_id)
++        && let Some(team) = response.0.pointer_mut("/result/team_effort")
++            .and_then(serde_json::Value::as_object_mut)
++    {
++        team.remove("approval");
++    }
++    Ok(response)
+ }
+ 
+ async fn snapshot(State(state): State<AppState>, Path(group_id): Path<String>) -> ApiResult {
+diff --git a/resources/mcp_tools.json b/resources/mcp_tools.json
+index 18abfa5..63c49cd 100644
+--- a/resources/mcp_tools.json
++++ b/resources/mcp_tools.json
+@@ -189,8 +189,8 @@
+         },
+         "task_effort": {
+           "type": "string",
+-          "enum": ["low", "medium", "high", "xhigh", "max", "critical_review", "retry", "blocked"],
+-          "description": "Opt-in local team only. Foreman assigns one member, mode send, for one turn. Use retry with the same effort_task after a failed check. critical_review is for the designated reviewer. A worker may report blocked only when replying directly to its assignment."
++          "enum": ["low", "medium", "high", "xhigh", "max", "critical_review", "retry", "restore_model", "blocked"],
++          "description": "Opt-in local team only. Foreman assigns one member, mode send, for one turn. Use retry with the same effort_task after a failed check. critical_review requests a one-turn review model. restore_model asks the user to return to the previous model. Both require approval to change the model. After 60s without approval the current model stays in use. A worker may report blocked only when replying directly to its assignment."
+         },
+         "effort_task": {
+           "type": "string",
+@@ -482,8 +482,8 @@
+         },
+         "task_effort": {
+           "type": "string",
+-          "enum": ["low", "medium", "high", "xhigh", "max", "critical_review", "retry", "blocked"],
+-          "description": "Opt-in local team only. Foreman assigns one member, mode send, for one turn. Use retry with the same effort_task after a failed check. critical_review is for the designated reviewer. A worker may report blocked only when replying directly to its assignment."
++          "enum": ["low", "medium", "high", "xhigh", "max", "critical_review", "retry", "restore_model", "blocked"],
++          "description": "Opt-in local team only. Foreman assigns one member, mode send, for one turn. Use retry with the same effort_task after a failed check. critical_review requests a one-turn review model. restore_model asks the user to return to the previous model. Both require approval to change the model. After 60s without approval the current model stays in use. A worker may report blocked only when replying directly to its assignment."
+         },
+         "effort_task": {
+           "type": "string",
+diff --git a/web/src/components/headless/LiveModelPicker.tsx b/web/src/components/headless/LiveModelPicker.tsx
+index 4258297..02fd1a3 100644
+--- a/web/src/components/headless/LiveModelPicker.tsx
++++ b/web/src/components/headless/LiveModelPicker.tsx
+@@ -3,6 +3,7 @@ import { Brain, RefreshCw } from "lucide-react";
+ import { useTranslation } from "react-i18next";
+ import { apiJson } from "../../services/api/base";
+ import { Button } from "../ui/button";
++import { ModelApproval } from "./ModelApproval";
+ import { LiveModelMenu } from "./LiveModelMenu";
+ import {
+   findModel,
+@@ -50,6 +51,7 @@ export function LiveModelPicker({
+   const [session, setSession] = useState<(Catalog & { generation: string }) | null>(null);
+   const [draft, setDraft] = useState("");
+   const [level, setLevel] = useState("");
++  const [lockLevel, setLockLevel] = useState(false);
+   const [busy, setBusy] = useState(false);
+   const [error, setError] = useState("");
+   const [notice, setNotice] = useState("");
+@@ -58,12 +60,19 @@ export function LiveModelPicker({
+     (data: Catalog & { generation: string }) => {
+       setSession(data);
+       setDraft(data.current);
++      setLockLevel(data.team_effort?.manual ?? false);
+       setLevel(selectedLevel(findModel(modelOptions(data, zh), data.current), data));
+     },
+     [zh],
+   );
+   const request = useCallback(
+-    async (change?: { generation: string; model: string; effort?: string }) => {
++    async (change?: {
++      generation: string;
++      model: string;
++      effort?: string;
++      model_revision?: string;
++      auto_effort?: boolean;
++    }) => {
+       const ticket = ++serial.current;
+       setError("");
+       setNotice("");
+@@ -108,7 +117,16 @@ export function LiveModelPicker({
+           window.dispatchEvent(
+             new CustomEvent("cccc-model-update", { detail: { url, generation, ...result.result } }),
+           );
+-        if (change) setNotice(zh ? "已切换，下一条消息生效" : "Switched for the next message.");
++        if (change)
++          setNotice(
++            result.result.team_effort?.revision
++              ? zh
++                ? "已切换并保存，重启后保留"
++                : "Switched and saved across restarts."
++              : zh
++                ? "已切换，下一条消息生效"
++                : "Switched for the next message.",
++          );
+       } catch (e) {
+         if (serial.current === ticket) {
+           if (!change) setSession(null);
+@@ -170,18 +188,29 @@ export function LiveModelPicker({
+           JSON.stringify(team) === JSON.stringify(schedule)
+         )
+           return;
+-        if (team.manual !== schedule?.manual || team.warning || schedule?.warning) {
+-          void request();
++        if (!session) return;
++        const old = findModel(modelOptions(session, zh), session.current);
++        const editing =
++          draft !== session.current ||
++          level !== selectedLevel(old, session) ||
++          lockLevel !== !!schedule?.manual;
++        if (
++          team.manual !== schedule?.manual ||
++          team.revision !== schedule?.revision ||
++          team.warning ||
++          schedule?.warning
++        ) {
++          if (!editing) void request();
++          else if (team.revision !== schedule?.revision)
++            setError(
++              zh ? "模型设置已更新，请刷新后重新确认" : "Settings changed. Refresh to confirm.",
++            );
+           return;
+         }
+-        if (!session) return;
+         const updated = { ...session, team_effort: team };
+-        if (!team.manual) {
+-          updated.current = team.active?.model ?? team.model;
+-          updated.effort = team.active?.effort ?? team.effort;
+-        }
+-        const old = findModel(modelOptions(session, zh), session.current);
+-        if (draft === session.current && level === selectedLevel(old, session)) sync(updated);
++        updated.current = team.active?.model ?? team.model;
++        updated.effort = team.active?.effort ?? team.effort;
++        if (!editing) sync(updated);
+         else setSession(updated);
+       } catch {
+         // Keep the last confirmed state while the member reconnects.
+@@ -194,7 +223,20 @@ export function LiveModelPicker({
+       stopped = true;
+       window.clearInterval(timer);
+     };
+-  }, [running, generation, schedule, session, draft, level, busy, request, sync, url, zh]);
++  }, [
++    running,
++    generation,
++    schedule,
++    session,
++    draft,
++    level,
++    lockLevel,
++    busy,
++    request,
++    sync,
++    url,
++    zh,
++  ]);
+ 
+   if (!running || (!session?.source && !error)) {
+     return extraAction ? (
+@@ -216,7 +258,12 @@ export function LiveModelPicker({
+   const changed =
+     !!session &&
+     !!picked &&
+-    (target !== session.current || level !== selectedLevel(current ?? undefined, session));
++    (target !== session.current ||
++      level !== selectedLevel(current ?? undefined, session) ||
++      (!!schedule?.revision && lockLevel !== schedule.manual));
++  const intent = (fixed: boolean) =>
++    schedule?.revision ? { model_revision: schedule.revision, auto_effort: !fixed } : {};
++  const approval = schedule?.approval;
+   const fallback = busy
+     ? zh
+       ? "读取中…"
+@@ -231,6 +278,7 @@ export function LiveModelPicker({
+     {
+       assigned: zh ? "按任务指定" : "Assigned",
+       review: zh ? "核心审计" : "Critical review",
++      pinned: zh ? "按手动设置" : "User selection",
+       retry: zh ? "返工升档" : "Rework",
+       ceiling: zh ? "已到最高档" : "At maximum",
+       decision: zh ? "总工裁决" : "Lead decision",
+@@ -282,6 +330,7 @@ export function LiveModelPicker({
+                 disabled={busy || !levels.length}
+                 onChange={(event) => {
+                   setLevel(event.target.value);
++                  if (schedule?.revision) setLockLevel(true);
+                   setNotice("");
+                   setError("");
+                 }}
+@@ -332,37 +381,82 @@ export function LiveModelPicker({
+                 void request({
+                   generation: session.generation,
+                   model: target,
++                  ...intent(lockLevel),
+                   ...(level && !picked?.variants ? { effort: level } : {}),
+                 });
+             }}
+           >
+-            {zh ? "切换" : "Switch"}
++            {schedule?.revision ? (zh ? "切换并保存" : "Apply and save") : zh ? "切换" : "Switch"}
+           </Button>
+         </div>
+         {extraAction}
+       </div>
++      {session && schedule && approval && (
++        <ModelApproval
++          key={approval.id}
++          group={groupId}
++          actor={actorId}
++          title={actorId}
++          generation={session.generation}
++          model={schedule.model}
++          question={approval}
++        />
++      )}
+       {session && schedule && (
+         <div
+           data-team-effort=""
+           className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--color-text-muted)]"
+         >
+-          <span className="font-medium text-[var(--color-text-secondary)]">
+-            {schedule.manual
+-              ? zh
+-                ? "本次运行手动固定"
+-                : "Manual this session"
+-              : schedule.effort
++          {schedule.revision && (
++            <span className="max-w-full truncate font-medium" title={schedule.model}>
++              {schedule.pinned
+                 ? zh
+-                  ? "总工自动调档"
+-                  : "Lead scheduling"
++                  ? "模型已锁定"
++                  : "Model pinned"
+                 : zh
+-                  ? "固定订阅档位"
+-                  : "Fixed subscription"}
+-          </span>
++                  ? "换模需确认"
++                  : "Model approval required"}
++              {" · "}
++              {schedule.model}
++            </span>
++          )}
++          {schedule.revision && schedule.effort ? (
++            <label className="flex items-center gap-1">
++              <input
++                type="checkbox"
++                checked={!lockLevel}
++                disabled={busy || !!schedule.active}
++                onChange={(event) => {
++                  setLockLevel(!event.target.checked);
++                  setNotice("");
++                }}
++              />
++              {zh ? "总工自动调档" : "Lead adjusts effort"}
++            </label>
++          ) : (
++            <span className="font-medium text-[var(--color-text-secondary)]">
++              {schedule.manual
++                ? zh
++                  ? "本次运行手动固定"
++                  : "Manual this session"
++                : schedule.effort
++                  ? zh
++                    ? "总工自动调档"
++                    : "Lead scheduling"
++                  : zh
++                    ? "固定订阅档位"
++                    : "Fixed subscription"}
++            </span>
++          )}
+           <span title={schedule.model}>
+             {zh ? "默认 " : "Default "}
+             {schedule.effort ? levelLabel(schedule.effort, zh) : schedule.model}
+           </span>
++          {schedule.revision && changed && !schedule.active && (
++            <span role="status" className="text-amber-600">
++              {zh ? "尚未保存，请点「切换并保存」" : "Pending. Apply and save to confirm."}
++            </span>
++          )}
+           {turn && !schedule.manual && !schedule.warning && (
+             <span title={turn.model}>
+               {schedule.active ? (zh ? "本轮 " : "Now ") : zh ? "上轮调度 " : "Last assignment "}
+@@ -376,7 +470,7 @@ export function LiveModelPicker({
+                 : "Could not confirm scheduled effort. Refresh to check."}
+             </span>
+           )}
+-          {(schedule.manual || schedule.warning) && (
++          {((schedule.manual && !changed) || schedule.warning) && (
+             <button
+               type="button"
+               className="font-medium underline underline-offset-2"
+@@ -385,17 +479,22 @@ export function LiveModelPicker({
+                 void request({
+                   generation: session.generation,
+                   model: schedule.model,
++                  ...intent(schedule.warning ? schedule.manual : false),
+                   ...(schedule.effort ? { effort: schedule.effort } : {}),
+                 })
+               }
+             >
+-              {schedule.effort
++              {schedule.warning
+                 ? zh
+-                  ? "恢复自动"
+-                  : "Resume scheduling"
+-                : zh
+-                  ? "恢复默认"
+-                  : "Restore default"}
++                  ? "重试当前设置"
++                  : "Retry selection"
++                : schedule.effort
++                  ? zh
++                    ? "恢复自动"
++                    : "Resume scheduling"
++                  : zh
++                    ? "恢复默认"
++                    : "Restore default"}
+             </button>
+           )}
+         </div>
+@@ -410,8 +509,8 @@ export function LiveModelPicker({
+         <p className="text-xs text-[var(--color-text-muted)]">
+           {schedule
+             ? zh
+-              ? "手动切换会固定本次运行的设置。恢复默认或重启成员后重新采用团队分工。"
+-              : "Manual changes last this session. Restore defaults or restart this member to resume the team settings."
++              ? "点「切换并保存」后，所选线路和模型在重启后保留。总工只能自动调整思考强度。换模需你同意，60 秒未处理则保留当前模型。"
++              : "Apply and save keeps this model after restart. Only effort can change automatically. Model requests expire after 60 seconds without switching."
+             : gateway
+               ? zh
+                 ? "仅更改此成员发往 Magpie 的模型。终端可能仍显示启动模型，重启后恢复启动设置。"
+diff --git a/web/src/components/headless/ModelApproval.test.tsx b/web/src/components/headless/ModelApproval.test.tsx
+new file mode 100644
+index 0000000..58a2c7a
+--- /dev/null
++++ b/web/src/components/headless/ModelApproval.test.tsx
+@@ -0,0 +1,171 @@
++// @vitest-environment happy-dom
++import { act } from "react";
++import { createRoot } from "react-dom/client";
++import { expect, it, vi } from "vite-plus/test";
++import { ModelApproval, ModelApprovalList } from "./ModelApproval";
++import { LiveModelPicker } from "./LiveModelPicker";
++import type { Actor } from "../../types";
++
++const rpc = vi.hoisted(() => vi.fn());
++vi.mock("../../services/api/base", () => ({ apiJson: rpc }));
++vi.mock("react-i18next", () => ({ useTranslation: () => ({ i18n: { language: "zh-CN" } }) }));
++
++const model = "workbuddy/kimi-k3.2-flash";
++const target = "qwenwork/glm-5.3-flash";
++const ask = { id: "request", temporary: false, target, expires: Date.now() + 60_000 };
++const team = { revision: "r1", pinned: true, model, effort: "high", manual: false, warning: false };
++const session = {
++  runtime: "pi",
++  model_control: true,
++  generation: "g1",
++  running: true,
++  team_effort: { ...team, approval: ask },
++};
++
++it.each([true, false])(
++  "requires an explicit decision from the chat card (allow %s)",
++  async (allow) => {
++    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
++    const host = document.createElement("div");
++    const root = createRoot(host);
++    const writes: unknown[] = [];
++    rpc.mockImplementation(async (_: string, init?: RequestInit) => {
++      if (!init?.body) return { ok: true, result: { state: session } };
++      writes.push(JSON.parse(String(init.body)));
++      return { ok: true, result: { responded: true } };
++    });
++    try {
++      await act(async () =>
++        root.render(
++          <ModelApprovalList
++            group="g"
++            actors={[
++              { title: "3号 · 审计", id: "reviewer", runtime: "pi", running: true } as Actor,
++            ]}
++          />,
++        ),
++      );
++      expect(host.textContent).toContain("3号 · 审计");
++      expect(host.textContent).toContain(model);
++      expect(host.textContent).toContain(target);
++      expect(writes).toHaveLength(0);
++      await act(async () => host.querySelectorAll("button")[allow ? 1 : 0].click());
++      expect(writes).toEqual([
++        { action: "team_model_decision", request_id: "request", generation: "g1", allow },
++      ]);
++      expect(host.querySelector("[data-model-approval]")).toBeNull();
++    } finally {
++      await act(async () => root.unmount());
++    }
++  },
++);
++
++it("expires without posting a decision or changing models", async () => {
++  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
++  const host = document.createElement("div");
++  const root = createRoot(host);
++  rpc.mockClear();
++  vi.useFakeTimers();
++  try {
++    await act(async () =>
++      root.render(
++        <ModelApproval
++          group="g"
++          actor="reviewer"
++          title="3"
++          generation="s"
++          model={model}
++          question={{ ...ask, temporary: true, expires: Date.now() + 60_000 }}
++        />,
++      ),
++    );
++    expect(host.textContent).toContain("仅本轮同意");
++    expect(host.textContent).toContain("60 秒");
++    await act(async () => {
++      vi.advanceTimersByTime(60_001);
++    });
++    expect(host.textContent).toBe("");
++    expect(rpc).not.toHaveBeenCalled();
++  } finally {
++    await act(async () => root.unmount());
++    vi.useRealTimers();
++  }
++});
++
++it("persists a model-only change separately from who picks effort", async () => {
++  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
++  const host = document.createElement("div");
++  document.body.append(host);
++  const root = createRoot(host);
++  const writes: unknown[] = [];
++  const models = [model, target].map((id) => ({ id, name: id, efforts: ["low", "high", "max"] }));
++  rpc.mockImplementation(async (_: string, init?: RequestInit) => {
++    if (!init?.body) return { ok: true, result: { state: session } };
++    const body = JSON.parse(String(init.body));
++    if (body.action === "set_model") writes.push(body);
++    const current = body.model ?? target;
++    const effort = body.effort ?? "high";
++    return {
++      ok: true,
++      result: {
++        current,
++        source: "Magpie",
++        effort,
++        models,
++        team_effort: {
++          ...team,
++          model: current,
++          effort,
++          manual: body.auto_effort === false,
++          revision: "r" + (writes.length + 1),
++        },
++      },
++    };
++  });
++  try {
++    await act(async () =>
++      root.render(<LiveModelPicker groupId="g" actorId="reviewer" runtime="pi" running compact />),
++    );
++    const button = (label: string) =>
++      Array.from(host.querySelectorAll("button")).find((e) => e.textContent === label)!;
++    await act(async () =>
++      host.querySelector<HTMLButtonElement>('button[aria-haspopup="dialog"]')!.click(),
++    );
++    await act(async () =>
++      document.querySelector<HTMLButtonElement>('button[aria-label="WorkBuddy"]')!.click(),
++    );
++    await act(async () =>
++      document.querySelector<HTMLElement>('[data-model-id="' + model + '"]')!.click(),
++    );
++    expect(host.textContent).toContain("尚未保存");
++    await act(async () => button("切换并保存").click());
++    expect(writes[0]).toMatchObject({
++      model_revision: "r1",
++      model,
++      auto_effort: true,
++      effort: "high",
++    });
++    const picker = host.querySelector("select")!;
++    await act(async () => {
++      picker.value = "max";
++      picker.dispatchEvent(new Event("change", { bubbles: true }));
++    });
++    await act(async () => button("切换并保存").click());
++    expect(writes[1]).toMatchObject({
++      model_revision: "r2",
++      model,
++      auto_effort: false,
++      effort: "max",
++    });
++    await act(async () => button("恢复自动").click());
++    expect(writes[2]).toMatchObject({
++      model_revision: "r3",
++      model,
++      auto_effort: true,
++      effort: "max",
++    });
++  } finally {
++    await act(async () => root.unmount());
++    host.remove();
++  }
++});
+diff --git a/web/src/components/headless/ModelApproval.tsx b/web/src/components/headless/ModelApproval.tsx
+new file mode 100644
+index 0000000..6dec5d2
+--- /dev/null
++++ b/web/src/components/headless/ModelApproval.tsx
+@@ -0,0 +1,205 @@
++import { useEffect, useState } from "react";
++import { useTranslation } from "react-i18next";
++import { apiJson } from "../../services/api/base";
++import type { Actor } from "../../types";
++import type { TeamEffort } from "./liveModelCatalog";
++import { Button } from "../ui/button";
++
++type Request = NonNullable<TeamEffort["approval"]>;
++const control = (group: string, actor: string) =>
++  `/api/v1/groups/${encodeURIComponent(group)}/actors/${encodeURIComponent(actor)}/headless/control`;
++
++export function ModelApproval({
++  group,
++  actor,
++  title,
++  generation,
++  model,
++  question,
++}: {
++  group: string;
++  actor: string;
++  title: string;
++  generation: string;
++  model: string;
++  question: Request;
++}) {
++  const { i18n } = useTranslation();
++  const zh = !!i18n.language?.startsWith("zh");
++  const [now, setNow] = useState(Date.now);
++  const [done, setDone] = useState(false);
++  const [busy, setBusy] = useState(false);
++  const [error, setError] = useState("");
++  const seconds = Math.max(0, Math.ceil((question.expires - now) / 1000));
++  useEffect(() => {
++    const timer = window.setInterval(() => setNow(Date.now()), 500);
++    function handled(event: Event) {
++      if ((event as CustomEvent<string>).detail === question.id) setDone(true);
++    }
++    window.addEventListener("cccc-model-decision", handled);
++    return () => {
++      window.clearInterval(timer);
++      window.removeEventListener("cccc-model-decision", handled);
++    };
++  }, [question.id]);
++  async function respond(allow: boolean) {
++    if (busy || done || Date.now() >= question.expires) return;
++    setBusy(true);
++    setError("");
++    try {
++      const result = await apiJson<{ responded: boolean }>(control(group, actor), {
++        method: "POST",
++        body: JSON.stringify({
++          action: "team_model_decision",
++          generation,
++          request_id: question.id,
++          allow,
++        }),
++      });
++      if (!result.ok) throw new Error(result.error.message);
++      setDone(true);
++      window.dispatchEvent(new CustomEvent("cccc-model-decision", { detail: question.id }));
++    } catch (e) {
++      setError(e instanceof Error ? e.message : zh ? "请刷新后重试" : "Please refresh and retry.");
++    } finally {
++      setBusy(false);
++    }
++  }
++  if (!seconds || done) return null;
++  return (
++    <div
++      data-model-approval=""
++      role="group"
++      aria-label={zh ? "模型切换申请" : "Model change request"}
++      className="my-1 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--glass-border-subtle)] bg-[var(--glass-bg)] px-3 py-2 text-xs"
++    >
++      <div className="min-w-0 flex-1 basis-72">
++        <div className="font-medium text-[var(--color-text-primary)]">
++          {zh
++            ? question.temporary
++              ? "总工申请本轮临时换模"
++              : "总工申请切回原模型"
++            : question.temporary
++              ? "One-turn model request"
++              : "Restore previous model?"}
++          {" · "}
++          {title}
++        </div>
++        <div className="break-all py-1">
++          <code>{model}</code> → <code>{question.target}</code>
++        </div>
++        <div className="text-[var(--color-text-muted)]">
++          {question.temporary
++            ? zh
++              ? "同意后仅本轮使用，结束自动恢复。"
++              : "For one turn only. "
++            : zh
++              ? "同意后会保存为该成员的模型。"
++              : "Approval saves the previous model. "}
++          {zh
++            ? `拒绝或 ${seconds} 秒内未处理，继续用当前模型。`
++            : `Decline or wait ${seconds}s to keep the current model.`}
++        </div>
++        {error && (
++          <p role="alert" className="text-rose-500">
++            {error}
++          </p>
++        )}
++      </div>
++      <div className="flex gap-1.5">
++        <Button
++          type="button"
++          size="sm"
++          variant="secondary"
++          disabled={busy}
++          onClick={() => void respond(false)}
++        >
++          {zh ? "拒绝，保留当前" : "Keep current"}
++        </Button>
++        <Button type="button" size="sm" disabled={busy} onClick={() => void respond(true)}>
++          {question.temporary
++            ? zh
++              ? "仅本轮同意"
++              : "Allow once"
++            : zh
++              ? "同意切回"
++              : "Restore and save"}
++        </Button>
++      </div>
++    </div>
++  );
++}
++
++type Waiting = {
++  actor: string;
++  title: string;
++  generation: string;
++  model: string;
++  question: Request;
++};
++
++export function ModelApprovalList({ group, actors }: { group: string; actors: Actor[] }) {
++  const audience = JSON.stringify(
++    actors
++      .filter(
++        (a) =>
++          a.running &&
++          !a.external_session_id &&
++          ["pi", "codex", "deepseek", "antigravity"].includes(
++            a.effective_runtime || a.runtime || "",
++          ),
++      )
++      .map((a) => [a.id, a.title || a.id, a.generation]),
++  );
++  const [items, setItems] = useState<Waiting[]>([]);
++  useEffect(() => {
++    const members: [string, string, string][] = JSON.parse(audience);
++    const abort = new AbortController();
++    let polling = false;
++    const poll = async () => {
++      if (polling || document.hidden || abort.signal.aborted) return;
++      polling = true;
++      try {
++        const list = await Promise.all(
++          members.map(async ([actor, title]): Promise<Waiting | null> => {
++            try {
++              const r = await apiJson<{
++                state: { running: boolean; generation: string; team_effort?: TeamEffort } | null;
++              }>(control(group, actor), { signal: abort.signal });
++              const state = r.ok ? r.result.state : null;
++              const team = state?.team_effort;
++              const question = team?.approval;
++              if (!state?.running || !team || !question || question.expires <= Date.now())
++                return null;
++              return { actor, title, generation: state.generation, model: team.model, question };
++            } catch {
++              return null;
++            }
++          }),
++        );
++        if (!abort.signal.aborted) {
++          const rows = list.filter((v): v is Waiting => !!v);
++          setItems((old) => (old.length || rows.length ? rows : old));
++        }
++      } finally {
++        polling = false;
++      }
++    };
++    void poll();
++    const timer = window.setInterval(poll, 3500);
++    document.addEventListener("visibilitychange", poll);
++    return () => {
++      abort.abort();
++      window.clearInterval(timer);
++      document.removeEventListener("visibilitychange", poll);
++    };
++  }, [group, audience]);
++  if (!items.length) return null;
++  return (
++    <div className="max-h-56 overflow-auto">
++      {items.map((item) => (
++        <ModelApproval key={item.question.id} group={group} {...item} />
++      ))}
++    </div>
++  );
++}
+diff --git a/web/src/components/headless/liveModelCatalog.ts b/web/src/components/headless/liveModelCatalog.ts
+index 3ca5864..e4729e3 100644
+--- a/web/src/components/headless/liveModelCatalog.ts
++++ b/web/src/components/headless/liveModelCatalog.ts
+@@ -16,6 +16,9 @@ export interface TeamTurn {
+ }
+ 
+ export interface TeamEffort {
++  pinned?: boolean;
++  revision?: string;
++  approval?: { id: string; temporary: boolean; target: string; expires: number } | null;
+   model: string;
+   effort: string | null;
+   manual: boolean;
+diff --git a/web/src/pages/chat/ChatTab.tsx b/web/src/pages/chat/ChatTab.tsx
+index 1d7e48f..e1d4f08 100644
+--- a/web/src/pages/chat/ChatTab.tsx
++++ b/web/src/pages/chat/ChatTab.tsx
+@@ -27,6 +27,7 @@ import {
+ import { actorGenerationIdentity } from "../../utils/actorIdentity";
+ import { currentReplyAttention, sameTerminalNotice } from "../../utils/currentReplyErrors";
+ import { hasPendingActorSwitch } from "../../features/runtimeSwitch/runtimeSwitchState";
++import { ModelApprovalList } from "../../components/headless/ModelApproval";
+ import { CodexChatRequests, CodexReplyContext, useCodexChat } from "../../components/messageBubble/CodexChat";
+ import { VirtualMessageList } from "../../components/VirtualMessageList";
+ import type { MessageSearchProps } from "../../components/MessageSearch";
+@@ -2255,6 +2256,9 @@ export function ChatTab({
+               ) : null}
+               {!readOnly && (
+                 <>
++                  {selectedGroupId && browserAdministrator && (
++                    <ModelApprovalList key={selectedGroupId} group={selectedGroupId} actors={actors} />
++                  )}
+                   <CodexChatRequests group={selectedGroupId} members={codexChat.members} reload={codexChat.reload} />
+                   {showAppPermissionNotice ? (
+                     <ChatGptAppPermissionNotice onDismiss={dismissAppPermissionNotice} />
+diff --git a/web/src/pages/chat/useRuntimeDockActorModel.ts b/web/src/pages/chat/useRuntimeDockActorModel.ts
+index 1701de4..94d03f9 100644
+--- a/web/src/pages/chat/useRuntimeDockActorModel.ts
++++ b/web/src/pages/chat/useRuntimeDockActorModel.ts
+@@ -225,12 +225,19 @@ async function fetchLiveModel(groupId: string, actor: Actor): Promise<void> {
+   const existing = inflight.get(key);
+   if (existing) return existing;
+ 
++  // A completed manual switch is newer than a hover request already in flight.
++  const prior = cache.get(key);
++  const commit = (row: CachedModelEntry) => {
++    if (cache.get(key) !== prior) return;
++    if (row.unsupported && prior?.modelLabel) return;
++    cache.set(key, row);
++  };
+   const task = (async () => {
+     const url = controlUrl(groupId, actor.id);
+     try {
+       const status = await apiJson<SessionControlState>(url);
+       if (!status.ok) {
+-        cache.set(key, {
++        commit({
+           modelId: "",
+           modelLabel: "",
+           source: "",
+@@ -251,7 +258,7 @@ async function fetchLiveModel(groupId: string, actor: Actor): Promise<void> {
+         active.model_control === false ||
+         (!active.model_control && !canProbeLegacy)
+       ) {
+-        cache.set(key, {
++        commit({
+           modelId: "",
+           modelLabel: "",
+           source: "",
+@@ -267,7 +274,7 @@ async function fetchLiveModel(groupId: string, actor: Actor): Promise<void> {
+         body: JSON.stringify({ generation: active.generation, action: "list_models" }),
+       });
+       if (!result.ok) {
+-        cache.set(key, {
++        commit({
+           modelId: "",
+           modelLabel: "",
+           source: "",
+@@ -278,7 +285,7 @@ async function fetchLiveModel(groupId: string, actor: Actor): Promise<void> {
+         return;
+       }
+       const resolved = resolveCatalogModelLabel(result.result, runtime);
+-      cache.set(key, {
++      commit({
+         modelId: resolved.modelId,
+         modelLabel: resolved.modelLabel,
+         source: resolved.source,
+@@ -287,7 +294,7 @@ async function fetchLiveModel(groupId: string, actor: Actor): Promise<void> {
+         fetchedAt: Date.now(),
+       });
+     } catch {
+-      cache.set(key, {
++      commit({
+         modelId: "",
+         modelLabel: "",
+         source: "",

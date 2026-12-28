@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  plugins-test:
+    name: Test Magpie & Handoff Plugins
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test magpie-context-guard
+        run: node --test magpie/magpie-context-guard/test/guard.test.mjs
+      - name: Test magpie-antigravity-usage
+        run: node --test magpie/magpie-antigravity-usage/test/usage.test.mjs
+      - name: Test magpie-cccc-usage
+        run: python3 -X utf8 -m unittest discover -s magpie/magpie-cccc-usage/test -p "test_*.py"
+      - name: Test cccc-task-handoff (CLI + MCP)
+        run: node --test plugins/cccc-task-handoff/tests/task-handoff.test.mjs plugins/cccc-task-handoff/tests/mcp-server.test.mjs
+
+  verify-cccc-patches:
+    name: Replay & Verify CCCC Patch Stack (v0.4.91)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate layers, apply patches onto upstream v0.4.91, and check baseline SHA-256
+        run: python3 -X utf8 scripts/kit.py apply 0.4.91 /tmp/cccc-0.4.91-patched
+      - name: Scan repo and patched CCCC baseline for leaked local paths or secrets
+        run: |
+          python3 - <<'PY'
+          import json, re, sys
+          from pathlib import Path
+
+          repo = Path(".")
+          patched = Path("/tmp/cccc-0.4.91-patched")
+          patterns = [
+              ("hardcoded_drive", re.compile(r"[A-Za-z]:[/\\](?:CCCC|AgentExtensions|MagpieAgent|Python|nodejs|Users)[/\\]")),
+              ("secret_token", re.compile(r"\b(?:ghp_|gho_|ghu_|sk-proj-|keen_)[A-Za-z0-9_-]{12,}")),
+          ]
+          skip_parts = {".git", "node_modules", ".github", "__pycache__"}
+          skip_files = {"o200k.js", "CONTRIBUTING.md"}
+          hits = []
+
+          # 1. Scan all non-patch repository files
+          for p in sorted(repo.rglob("*")):
+              if not p.is_file() or p.name in skip_files or (skip_parts & set(p.parts)):
+                  continue
+              if p.suffix in {".patch", ".png", ".jpg", ".ico", ".zip", ".exe"}:
+                  continue
+              text = p.read_text(encoding="utf-8", errors="ignore")
+              for i, line in enumerate(text.splitlines(), 1):
+                  for kind, rx in patterns:
+                      if rx.search(line):
+                          hits.append(f"{kind}: {p}:{i}: {line.strip()[:120]}")
+
+          # 2. Scan every final patched CCCC file in baseline.json
+          baseline = json.loads((repo / "cccc/baseline.json").read_text(encoding="utf-8"))
+          for rel in sorted(baseline):
+              p = patched / rel
+              text = p.read_text(encoding="utf-8", errors="ignore")
+              for i, line in enumerate(text.splitlines(), 1):
+                  for kind, rx in patterns:
+                      if rx.search(line):
+                          hits.append(f"{kind} (patched): {rel}:{i}: {line.strip()[:120]}")
+
+          if hits:
+              print("Hygiene scan failed:\n" + "\n".join(hits), file=sys.stderr)
+              sys.exit(1)
+          print(f"Hygiene scan passed across repository and {len(baseline)} patched CCCC files.")
+          PY

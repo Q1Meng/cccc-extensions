@@ -1,0 +1,2179 @@
+diff --git a/crates/cccc-contracts/src/message_args.rs b/crates/cccc-contracts/src/message_args.rs
+index 7fb2683..74eaedc 100644
+--- a/crates/cccc-contracts/src/message_args.rs
++++ b/crates/cccc-contracts/src/message_args.rs
+@@ -131,6 +131,7 @@ const CHAT_CHECKED: &[&str] = &[
+ ];
+ 
+ const SEND: &[&str] = &[
++    "visibility",
+     "path",
+     "reply_to",
+     "quote_text",
+@@ -143,7 +144,7 @@ const SEND: &[&str] = &[
+     "dst_message_mode",
+ ];
+ 
+-const REPLY: &[&str] = &["reply_to", "quote_text"];
++const REPLY: &[&str] = &["reply_to", "quote_text", "visibility"];
+ 
+ /// Inbound IM provenance, attached by the Web's IM bridge and no-MCP send. A
+ /// reply drops it, so the reply still reaches IM subscribers.
+@@ -157,7 +158,7 @@ pub const IM: &[&str] = &[
+     "source_message_id",
+ ];
+ 
+-const SEND_FILES: &[&str] = &["paths", "path", "dst_group_id"];
++const SEND_FILES: &[&str] = &["paths", "path", "dst_group_id", "visibility"];
+ 
+ const SEND_CROSS_GROUP: &[&str] = &["dst_group_id", "path", "reply_to", "quote_text"];
+ 
+diff --git a/crates/cccc-core/src/inbox.rs b/crates/cccc-core/src/inbox.rs
+index 32b133a..b928024 100644
+--- a/crates/cccc-core/src/inbox.rs
++++ b/crates/cccc-core/src/inbox.rs
+@@ -498,6 +498,19 @@ pub fn foreman_delivery_closed(state: &str, retryable: Option<bool>) -> bool {
+         || (state == "failed" && retryable == Some(false))
+ }
+ 
++/// Only explicitly marked local chat can be read outside its delivery audience.
++/// A missing marker keeps historical messages on their original routing rules.
++pub fn is_group_chat(event: &Event) -> bool {
++    event.kind == "chat.message"
++        && event.data.get("visibility").and_then(|value| value.as_str()) == Some("group")
++        && event.data.get("hidden").and_then(|value| value.as_bool()) != Some(true)
++        && !event.data.get("refs").and_then(|v| v.as_array()).is_some_and(|refs|
++            refs.iter().any(|item| item.get("control_kind").is_some()))
++        && !["src_group_id", "dst_group_id", "connect_message", "transport", "_voice_origin"]
++            .iter()
++            .any(|key| event.data.contains_key(*key))
++}
++
+ pub fn is_for_actor(group: &GroupDoc, event: &Event, actor_id: &str) -> bool {
+     if event.by == actor_id
+         || !matches!(event.kind.as_str(), "chat.message" | "system.notify")
+@@ -525,7 +538,8 @@ pub fn is_for_actor(group: &GroupDoc, event: &Event, actor_id: &str) -> bool {
+     } else if internal {
+         return to.contains(&actor_id);
+     }
+-    to.is_empty()
++    // An unaddressed group post is history only. Older empty lists were broadcasts.
++    (to.is_empty() && !event.data.contains_key("visibility"))
+         || to.contains(&actor_id)
+         || to.contains(&"@all")
+         || (to.contains(&"@peers") && effective_role(group, actor_id) == Some(ActorRole::Peer))
+diff --git a/crates/cccc-core/src/permissions.rs b/crates/cccc-core/src/permissions.rs
+index 2aa83b6..08ee7b2 100644
+--- a/crates/cccc-core/src/permissions.rs
++++ b/crates/cccc-core/src/permissions.rs
+@@ -76,8 +76,8 @@ pub fn require_group_member(group: &GroupDoc, by: &str) -> io::Result<()> {
+         .ok_or_else(|| io::Error::other(format!("unknown actor: {who}")))
+ }
+ 
+-/// History shows an agent its own traffic. No role reads another agent's, or the
+-/// Foreman could read what a member told only the user.
++/// History is read under the caller's own identity. Public posts can appear
++/// there without granting access to anyone else's private messages.
+ pub fn require_history(group: &GroupDoc, by: &str, target: &str) -> io::Result<()> {
+     let who = by.trim();
+     if who.is_empty() || who == "user" || who == "system" {
+@@ -91,14 +91,7 @@ pub fn require_history(group: &GroupDoc, by: &str, target: &str) -> io::Result<(
+ }
+ 
+ pub fn require_inbox(group: &GroupDoc, by: &str, target: &str) -> io::Result<()> {
+-    let who = by.trim();
+-    if who.is_empty() || who == "user" || who == "system" {
+-        return Ok(());
+-    }
+-    match effective_role(group, who) {
+-        Some(ActorRole::Foreman) => Ok(()),
+-        Some(ActorRole::Peer) if who == target => Ok(()),
+-        Some(ActorRole::Peer) => Err(io::Error::other(format!("permission denied: {who}"))),
+-        None => Err(io::Error::other(format!("unknown actor: {who}"))),
+-    }
++    // A group-wide summary is separate. Reading another member's mailbox
++    // would expose private Mail and could also consume it on their behalf.
++    require_history(group, by, target)
+ }
+diff --git a/crates/cccc-daemon/src/ops/actor_delivery_render.rs b/crates/cccc-daemon/src/ops/actor_delivery_render.rs
+index ea63175..b0874bb 100644
+--- a/crates/cccc-daemon/src/ops/actor_delivery_render.rs
++++ b/crates/cccc-daemon/src/ops/actor_delivery_render.rs
+@@ -216,7 +216,9 @@ fn format_envelope(group: &GroupDoc, event: &Event, body: &str, reply_closed: bo
+         format!("{}[{}]", event.by, source.join(" / "))
+     };
+     let targets = strings(event, "to");
+-    let targets = if targets.is_empty() {
++    let targets = if targets.is_empty() && inbox::is_group_chat(event) {
++        "group history (no delivery)".to_owned()
++    } else if targets.is_empty() {
+         "@all".to_owned()
+     } else {
+         targets.join(", ")
+@@ -244,7 +246,12 @@ fn format_envelope(group: &GroupDoc, event: &Event, body: &str, reply_closed: bo
+         let sent = sent_at(event)
+             .map(|sent| format!(" sent={sent}"))
+             .unwrap_or_default();
+-        format!(" [event_id={}{sent}{reply_required}]", event.id)
++        let scope = match text(event, "visibility").as_str() {
++            "group" => " visibility=group",
++            "private" => " visibility=private",
++            _ => "",
++        };
++        format!(" [event_id={}{sent}{reply_required}{scope}]", event.id)
+     };
+     if voice_relay {
+         return format!(
+diff --git a/crates/cccc-daemon/src/ops/event_prefix.rs b/crates/cccc-daemon/src/ops/event_prefix.rs
+index 0c7bd1e..e3b767e 100644
+--- a/crates/cccc-daemon/src/ops/event_prefix.rs
++++ b/crates/cccc-daemon/src/ops/event_prefix.rs
+@@ -21,11 +21,15 @@ pub(super) fn is_prefix(raw: &str) -> bool {
+             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+ }
+ 
+-/// An actor can read the messages it sent and the events delivered to it.
+-/// This is the visibility of an exact read.
++/// History access is independent of delivery, wake-up and read receipts.
++/// Callers also restrict reads to the actor's current registration.
+ pub(super) fn readable_by(group: &GroupDoc, event: &Event, actor_id: &str) -> bool {
+     (event.kind == "chat.message" && event.by == actor_id)
+         || super::actor_delivery::event_targets_actor(group, event, actor_id)
++        || (cccc_core::inbox::is_group_chat(event)
++            && event.group_id == group.group_id
++            && (actor_id == "user"
++                || cccc_core::actors::visible(group).any(|actor| actor.id == actor_id)))
+ }
+ 
+ /// The one event in `events[from..]` that `readable` accepts and whose ID
+diff --git a/crates/cccc-daemon/src/ops/message_metadata.rs b/crates/cccc-daemon/src/ops/message_metadata.rs
+index 540b191..bf11e69 100644
+--- a/crates/cccc-daemon/src/ops/message_metadata.rs
++++ b/crates/cccc-daemon/src/ops/message_metadata.rs
+@@ -88,8 +88,7 @@ pub fn add_cross_group_reply_snapshot(target: &Event, data: &mut Map<String, Val
+     }
+ }
+ 
+-/// The members who can read `parent_id` with `message_history`: it was sent by
+-/// or to them after they joined.
++/// The members who can read the parent in their current registration.
+ fn quote_readers(
+     home: &HomeLayout,
+     group: &GroupDoc,
+@@ -119,6 +118,50 @@ fn quote_readers(
+     .map_err(OpError::io)
+ }
+ 
++/// Validate on the resolved IDs before upload, wake-up or append. A reply
++/// cannot publish a private or legacy parent, even from a user-facing port.
++pub(super) fn check_reply_visibility(
++    home: &HomeLayout,
++    group: &GroupDoc,
++    by: &str,
++    data: &mut Map<String, Value>,
++) -> Result<(), OpError> {
++    let Some(scope) = data.get("visibility").and_then(Value::as_str) else {
++        return Ok(());
++    };
++    let Some(parent_id) = data.get("reply_to").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
++        data.remove("quote_text");
++        return Ok(());
++    };
++    let parent = super::messaging::find_event(home, &group.group_id, parent_id)?;
++    let public_parent = cccc_core::inbox::is_group_chat(&parent);
++    let readers = quote_readers(home, group, parent_id)?;
++    if by != "user" && !readers.contains(by) {
++        return Err(OpError::new("event_not_found", "Reply target unavailable in your history"));
++    }
++    if !public_parent {
++        if scope == "group" {
++            return Err(OpError::new("invalid_visibility", "A private or legacy thread cannot be made public"));
++        }
++        let user_participated = parent.by == "user" || cccc_core::inbox::is_for_actor(group, &parent, "user");
++        let allowed = data.get("to").and_then(Value::as_array).into_iter().flatten()
++            .filter_map(Value::as_str).all(|id| if id == "user" { user_participated } else { readers.contains(id) });
++        if !allowed {
++            return Err(OpError::new("invalid_recipient", "Private replies must stay with original participants"));
++        }
++    }
++    // A member added since the parent cannot read it. Avoid copying that
++    // earlier content into the newer post, even when its author is the user.
++    let all_can_quote = actors::visible(group).all(|actor| {
++        readers.contains(&actor.id) || (scope == "private" && !data.get("to")
++            .and_then(Value::as_array).is_some_and(|ids| ids.iter().any(|v| v == &actor.id)))
++    });
++    if !all_can_quote {
++        data.remove("quote_text");
++    }
++    Ok(())
++}
++
+ /// Whether `by` may quote `parent_id`. Chet has the user's authority, and both
+ /// can read the whole Group.
+ pub(super) fn can_quote(
+diff --git a/crates/cccc-daemon/src/ops/messaging.rs b/crates/cccc-daemon/src/ops/messaging.rs
+index 458b629..68b0009 100644
+--- a/crates/cccc-daemon/src/ops/messaging.rs
++++ b/crates/cccc-daemon/src/ops/messaging.rs
+@@ -22,6 +22,8 @@ mod slash_skill;
+ mod stream;
+ mod tracked_send;
+ mod voice_relay;
++#[cfg(test)]
++mod visibility_tests;
+ 
+ pub(super) fn send_local_session(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
+     send(home, request, "chat.message")
+@@ -106,6 +108,9 @@ fn send_files(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
+     // promise that a retry or a failed check reads and stores no file.
+     reply_questions::reject_fields(&request.args, "send_files")?;
+     if string_arg(request, "dst_group_id").is_some_and(|value| !value.trim().is_empty()) {
++        if request.args.contains_key("visibility") {
++            return Err(OpError::new("invalid_visibility", "Visibility is local to a Group"));
++        }
+         return cross_group_preflight::send_files(home, request, &group, paths);
+     }
+     let authority_by = string_arg(request, "by").unwrap_or_else(|| "user".into());
+@@ -711,6 +716,7 @@ fn send_with_origin(
+         )?;
+         // Recipients are final here, for a local reply and a relayed copy. A
+         // question's replay below compares what is stored.
++        super::message_metadata::check_reply_visibility(home, &group, &by, &mut data)?;
+         super::message_metadata::keep_readable_quote(
+             home,
+             &group,
+@@ -887,6 +893,7 @@ fn preflight_upload_send(home: &HomeLayout, request: &DaemonRequest) -> OpResult
+     let mut data = upload_preflight_data(request);
+     message_validation::normalize(home, &group, Some(&authority_by), &mut data)?;
+     super::messaging_recipients::normalize_chat_preflight(&group, &by, &mut data, false)?;
++    super::message_metadata::check_reply_visibility(home, &group, &by, &mut data)?;
+     validate_upload_content(request, &data)?;
+     object(json!({"ready":true}))
+ }
+@@ -978,7 +985,7 @@ fn preflight_upload_reply(home: &HomeLayout, request: &DaemonRequest) -> OpResul
+         forwarded.args.remove(key);
+     }
+     super::message_metadata::add_reply_snapshot(&target, &mut forwarded.args);
+-    if recipient_tokens(&forwarded.args).is_empty() && !service_reply {
++    if needs_reply_default(&forwarded.args, &target) && !service_reply {
+         forwarded.args.insert(
+             "to".into(),
+             json!(default_reply_recipients(&group, &by, &target)),
+@@ -999,6 +1006,7 @@ fn preflight_upload_reply(home: &HomeLayout, request: &DaemonRequest) -> OpResul
+         false,
+         service_reply,
+     )?;
++    super::message_metadata::check_reply_visibility(home, &group, &by, &mut data)?;
+     validate_upload_content(request, &data)?;
+     object(json!({"ready":true}))
+ }
+@@ -1127,7 +1135,7 @@ fn reply(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
+         forwarded.args.remove(key);
+     }
+     super::message_metadata::add_reply_snapshot(&target, &mut forwarded.args);
+-    if recipient_tokens(&forwarded.args).is_empty() && !service_reply {
++    if needs_reply_default(&forwarded.args, &target) && !service_reply {
+         forwarded.args.insert(
+             "to".into(),
+             json!(default_reply_recipients(&group, &by, &target)),
+@@ -1192,6 +1200,9 @@ fn is_default_service_reply(
+ /// leave it, back to a Connect peer or to the local Group a message came from,
+ /// is refused. The binding is set by the MCP router, never by the caller.
+ fn reject_remote_reply_route(request: &DaemonRequest) -> Result<(), OpError> {
++    if request.args.contains_key("visibility") {
++        return Err(OpError::new("invalid_visibility", "Visibility is local to a Group"));
++    }
+     let remote = request
+         .args
+         .get("_cccc_native_binding")
+@@ -1609,6 +1620,14 @@ fn recipient_tokens(args: &Map<String, Value>) -> Vec<String> {
+         .collect()
+ }
+ 
++fn needs_reply_default(args: &Map<String, Value>, target: &Event) -> bool {
++    // An omitted "to" answers the author. An explicitly cleared recipient
++    // list on a group post must never be replaced with the default Foreman.
++    recipient_tokens(args).is_empty()
++        && !(args.contains_key("to") && (args.contains_key("visibility")
++            || target.data.contains_key("visibility")))
++}
++
+ fn default_reply_recipients(group: &GroupDoc, by: &str, target: &Event) -> Vec<String> {
+     if follows_chet_answer(group, by, target) {
+         return if by == "user" {
+@@ -1626,7 +1645,7 @@ fn default_reply_recipients(group: &GroupDoc, by: &str, target: &Event) -> Vec<S
+         }];
+     }
+     let original_to = recipient_tokens(&target.data);
+-    if !original_to.is_empty() {
++    if !original_to.is_empty() || cccc_core::inbox::is_group_chat(target) {
+         return original_to;
+     }
+     vec![super::messaging_recipients::default_recipient(group).into()]
+diff --git a/crates/cccc-daemon/src/ops/messaging/message_validation.rs b/crates/cccc-daemon/src/ops/messaging/message_validation.rs
+index 0a7788b..aee076d 100644
+--- a/crates/cccc-daemon/src/ops/messaging/message_validation.rs
++++ b/crates/cccc-daemon/src/ops/messaging/message_validation.rs
+@@ -15,6 +15,23 @@ pub(super) fn normalize(
+     data.remove("_cccc_web_binding");
+     data.remove("_cccc_native_binding");
+     normalize_destination(data)?;
++    // Replies through MCP normally omit visibility. Inherit only a local
++    // parent's explicit marker, including when "send" carries reply_to.
++    if local_caller.is_some()
++        && !data.contains_key("_voice_origin")
++        && !data.contains_key("transport")
++        && !data.contains_key("visibility")
++        && !data.get("refs").and_then(Value::as_array).is_some_and(|refs|
++            refs.iter().any(|item| item.get("control_kind").is_some()))
++        && let Some(id) = data.get("reply_to").and_then(Value::as_str).filter(|s| !s.is_empty())
++        && let Some(parent) = ledger::find_event(
++            &store(home)?.ledger_path(&group.group_id).map_err(OpError::io)?, id
++        ).map_err(OpError::io)?
++        && (cccc_core::inbox::is_group_chat(&parent)
++            || parent.data.get("visibility").and_then(Value::as_str) == Some("private"))
++    {
++        data.insert("visibility".into(), parent.data["visibility"].clone());
++    }
+     check_reply_participants(home, group, None, data)?;
+     normalize_scoped_path(group, local_caller, data)?;
+     normalize_attachments(home, group, data)?;
+diff --git a/crates/cccc-daemon/src/ops/messaging/visibility_tests.rs b/crates/cccc-daemon/src/ops/messaging/visibility_tests.rs
+new file mode 100644
+index 0000000..1b3b3e7
+--- /dev/null
++++ b/crates/cccc-daemon/src/ops/messaging/visibility_tests.rs
+@@ -0,0 +1,147 @@
++use cccc_contracts::{Actor, DaemonRequest, DaemonResponse, Event, GroupState};
++use cccc_core::{GroupStore, HomeLayout, actors, inbox, ledger};
++use serde_json::{Value, json};
++
++struct Chat {
++    _temp: tempfile::TempDir,
++    home: HomeLayout,
++    id: String,
++}
++
++impl Chat {
++    fn new() -> Self {
++        let temp = tempfile::tempdir().unwrap();
++        let home = HomeLayout::from_path(temp.path()).unwrap();
++        home.initialize().unwrap();
++        let store = GroupStore::new(home.clone()).unwrap();
++        let mut group = store.create("visibility", "").unwrap();
++        for id in ["manager", "dsh", "peer"] {
++            actors::add(&mut group, Actor::new(id)).unwrap();
++        }
++        for member in &mut group.actors {
++            member.enabled = false;
++        }
++        group.state = GroupState::Paused;
++        group.running = false;
++        store.save(&group).unwrap();
++        Self { _temp: temp, home, id: group.group_id }
++    }
++
++    fn call(&self, op: &str, by: &str, mut args: Value) -> DaemonResponse {
++        args["group_id"] = json!(self.id);
++        args["by"] = json!(by);
++        if op == "message_history" || op == "inbox_peek" {
++            args.as_object_mut().unwrap().entry("actor_id").or_insert(json!(by));
++        }
++        crate::dispatch::dispatch(&self.home, &DaemonRequest {
++            v:1, op: op.into(), args: args.as_object().unwrap().clone()
++        })
++    }
++
++    fn ok(&self, op: &str, by: &str, args: Value) -> Value {
++        let response = self.call(op, by, args);
++        assert!(response.ok, "{op}: {:?}", response.error);
++        json!(response.result)
++    }
++}
++
++#[test]
++fn group_history_search_pagination_exact_read_and_reply_do_not_deliver_to_observers() {
++    let c = Chat::new();
++    let first = c.ok("send", "user", json!({"visibility":"group","text":"public first","to":["dsh"],"message_mode":"request_reply"}));
++    let id = first["event"]["id"].as_str().unwrap();
++    let store = GroupStore::new(c.home.clone()).unwrap();
++    let group = store.load(&c.id).unwrap();
++    let event: Event = serde_json::from_value(first["event"].clone()).unwrap();
++    for member in &group.actors {
++        assert_eq!(member.enabled, member.id=="dsh");
++        assert_eq!(inbox::is_for_actor(&group,&event,&member.id), member.id=="dsh");
++    }
++    for selector in [id, &id[..8]] {
++        let exact = c.ok("message_history","manager",json!({"event_id":selector,"with_obligation_status":true}));
++        assert_eq!(exact["messages"][0]["id"], id);
++        assert!(exact["delivery_text"].as_str().unwrap().contains("public first"));
++        assert!(!exact["delivery_text"].as_str().unwrap().contains("reply_required"));
++        assert!(exact["obligation_status"].get("dsh").is_none());
++    }
++    let second = c.ok("reply","dsh",json!({"text":"public second","reply_to":&id[..8]}));
++    assert_eq!(second["event"]["data"]["visibility"],"group");
++    assert_eq!(second["event"]["data"]["to"],json!(["user"]));
++    let page = c.ok("message_history","manager",json!({"query":"public","limit":1}));
++    assert_eq!(page["has_more"],true);
++    assert_eq!(page["messages"][0]["by"],"dsh");
++    let older = c.ok("message_history","manager",json!({"before_event_id":second["event"]["id"],"sender":"user","query":"FIRST public"}));
++    assert_eq!(older["messages"][0]["id"],id);
++    assert!(c.ok("inbox_peek","manager",json!({}))["messages"].as_array().unwrap().is_empty());
++    assert!(!c.call("message_history","manager",json!({"actor_id":"dsh"})).ok);
++    let private = c.ok("reply","user",json!({"reply_to":second["event"]["id"],"text":"private aside","visibility":"private","to":["dsh"]}));
++    assert!(!c.call("message_history","peer",json!({"event_id":private["event"]["id"]})).ok);
++    let mut rejoin = Event::new("actor.add",&c.id);
++    rejoin.data.insert("actor".into(),json!({"id":"manager"}));
++    ledger::append(&store.ledger_path(&c.id).unwrap(), &rejoin).unwrap();
++    assert!(!c.call("message_history","manager",json!({"event_id":id})).ok);
++    assert_eq!(c.ok("message_history","manager",json!({}))["messages"],json!([]));
++}
++
++#[test]
++fn private_and_unmarked_history_remain_private_including_quotes_and_uploads() {
++    let c = Chat::new();
++    for marked in [false,true] {
++        let mut args = json!({"text":"private text","to":["dsh"],"message_mode":"send"});
++        if marked { args["visibility"]=json!("private"); }
++        let parent = c.ok("send","user",args);
++        let id = &parent["event"]["id"];
++        let reply = c.ok("reply","dsh",json!({"text":"reply","reply_to":id}));
++        if marked { assert_eq!(reply["event"]["data"]["visibility"],"private"); }
++        for who in ["manager","peer"] {
++            assert_eq!(c.ok("message_history",who,json!({}))["messages"], json!([]));
++            for msg in [id, &reply["event"]["id"]] {
++                assert!(!c.call("message_history",who,json!({"event_id":msg})).ok);
++            }
++        }
++        for op in ["reply","send","message_upload_preflight"] {
++            let mut attempted = json!({"visibility":"group","text":"oops","to":["dsh"],"reply_to":id,"message_mode":"send"});
++            if op=="message_upload_preflight" { attempted["operation"]=json!("reply"); attempted["has_attachments"]=json!(true); }
++            let error = c.call(op,"user",attempted).error.unwrap();
++            assert_eq!(error.code,"invalid_visibility","{op}");
++        }
++        assert!(!c.call("reply","user",json!({"visibility":"private","text":"oops","to":["peer"],"reply_to":id})).ok);
++    }
++}
++
++#[test]
++fn unaddressed_group_posts_keep_the_group_paused_and_mail_stays_targeted() {
++    let c = Chat::new();
++    let store = GroupStore::new(c.home.clone()).unwrap();
++    for invalid in [
++        json!({"visibility":"private","to":[],"message_mode":"send"}),
++        json!({"visibility":"private","to":["@all"],"message_mode":"send"}),
++        json!({"visibility":"public","to":[],"message_mode":"send"}),
++        json!({"visibility":"group","to":[],"message_mode":"mail"}),
++        json!({"visibility":"group","to":[],"message_mode":"request_reply"}),
++        json!({"visibility":"group","to":["@chet"],"message_mode":"send"})
++    ] {
++        let mut args=invalid;
++        args["text"]=json!("invalid");
++        assert!(!c.call("send","user",args).ok);
++    }
++    let sent=c.ok("send","user",json!({"text":"FYI","visibility":"group","to":[],"message_mode":"send"}));
++    let e: Event=serde_json::from_value(sent["event"].clone()).unwrap();
++    assert_eq!(e.data["to"], json!([]));
++    let follow=c.ok("reply","user",json!({"text":"More","visibility":"group","to":[],"reply_to":e.id}));
++    assert_eq!(follow["event"]["data"]["to"], json!([]));
++    c.ok("send","user",json!({"text":"Mail","visibility":"group","to":["dsh"],"message_mode":"mail"}));
++    for op in ["inbox_peek", "inbox_read"] {
++        assert!(!c.call(op, "manager", json!({"actor_id":"dsh"})).ok);
++    }
++    let group=store.load(&c.id).unwrap();
++    assert_eq!(group.state,GroupState::Paused);
++    assert!(!group.running);
++    for actor in &group.actors {
++        assert!(!actor.enabled);
++        assert!(!inbox::is_for_actor(&group,&e,&actor.id));
++        assert_eq!(c.ok("message_history",&actor.id,json!({}))["messages"].as_array().unwrap().len(),3);
++        let unread=c.ok("inbox_peek",&actor.id,json!({}));
++        assert_eq!(unread["messages"].as_array().unwrap().len(),usize::from(actor.id=="dsh"));
++    }
++}
+diff --git a/crates/cccc-daemon/src/ops/messaging_inbox.rs b/crates/cccc-daemon/src/ops/messaging_inbox.rs
+index f9f1047..a93a6fe 100644
+--- a/crates/cccc-daemon/src/ops/messaging_inbox.rs
++++ b/crates/cccc-daemon/src/ops/messaging_inbox.rs
+@@ -127,7 +127,7 @@ pub fn history(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
+         let events = &events[generation..];
+         let visible = |event: &Event| {
+             event.kind == "chat.message"
+-                && (event.by == actor_id || inbox::is_for_actor(&group, event, &actor_id))
++                && super::event_prefix::readable_by(&group, event, &actor_id)
+         };
+         // The anchor is the oldest visible message with that ID, as before. The
+         // page walks back from it, or from the newest event, and stops one match
+@@ -259,8 +259,20 @@ fn history_event(
+             result["obligation_status"] = json!(obligations);
+         }
+     }
+-    let mut delivery_text =
+-        super::actor_delivery_render::render_with_context(group, batch, &context);
++    let observing = inbox::is_group_chat(&event)
++        && event.by != actor_id
++        && !inbox::is_for_actor(group, &event, actor_id);
++    let mut delivery_text = if observing {
++        // Keep the exact raw message in the MCP projection. An observer has
++        // neither an assignment nor a reply obligation, even on request_reply.
++        Some(format!(
++            "[cccc] Group history from {}. You were not addressed. No action or reply is required from you.\n{}",
++            event.by,
++            event.data.get("text").and_then(Value::as_str).unwrap_or_default()
++        ))
++    } else {
++        super::actor_delivery_render::render_with_context(group, batch, &context)
++    };
+     if let Some(actor) = cccc_core::actors::find(group, actor_id)
+         .filter(|actor| !actor.external_session_id.is_empty())
+         && let Some(text) = delivery_text.as_mut()
+diff --git a/crates/cccc-daemon/src/ops/messaging_recipients.rs b/crates/cccc-daemon/src/ops/messaging_recipients.rs
+index 0fd1398..3c91c65 100644
+--- a/crates/cccc-daemon/src/ops/messaging_recipients.rs
++++ b/crates/cccc-daemon/src/ops/messaging_recipients.rs
+@@ -77,7 +77,36 @@ pub(super) fn normalize_chat_preflight_for_service_reply(
+                 .collect::<Vec<_>>()
+         })
+         .unwrap_or_default();
+-    let raw = request_reply::normalize_targets(group, &message_mode, raw)?;
++    let visibility = match data.get("visibility") {
++        None => None,
++        Some(Value::String(value)) if matches!(value.as_str(), "group" | "private") => {
++            Some(value.as_str())
++        }
++        _ => return Err(OpError::new("invalid_visibility", "Use group or private")),
++    };
++    if visibility.is_some() {
++        if (by != "user" && !actors::visible(group).any(|actor| actor.id == by))
++            || data.get("refs").and_then(Value::as_array).is_some_and(|refs|
++                refs.iter().any(|item| item.get("control_kind").is_some()))
++            || ["dst_group_id", "src_group_id", "connect_message", "transport", "_voice_origin"]
++                .iter()
++                .any(|key| data.contains_key(*key))
++        {
++            return Err(OpError::new("invalid_visibility", "Visibility is local to a Group"));
++        }
++        if data.get("to").is_some_and(|to| !to.as_array().is_some_and(|items|
++            items.iter().all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))))
++        {
++            return Err(OpError::new("invalid_recipient", "Use an array of recipient IDs"));
++        }
++        if raw.is_empty() && (visibility == Some("private") || message_mode != "send") {
++            return Err(OpError::new("invalid_recipient", "Select a recipient for a private message, Mail or a reply request"));
++        }
++    }
++    // Private audiences cannot drift when the Foreman changes. Resolve that
++    // selector to a specific member and refuse the two broadcast selectors.
++    let resolve_mode = if visibility == Some("private") { "request_reply" } else { &message_mode };
++    let raw = request_reply::normalize_targets(group, resolve_mode, raw)?;
+     if raw.iter().any(|token| {
+         token
+             .trim()
+@@ -98,6 +127,9 @@ pub(super) fn normalize_chat_preflight_for_service_reply(
+         }
+     }
+     let service_target = service_reply || service_selectors > 0;
++    if service_target && visibility.is_some() {
++        return Err(OpError::new("invalid_visibility", "Chet has a separate conversation"));
++    }
+     let mut recipients = if service_target {
+         if web_admission.is_some_and(|value| value != Value::Bool(true)) {
+             return Err(OpError::new(
+@@ -134,7 +166,7 @@ pub(super) fn normalize_chat_preflight_for_service_reply(
+         actors::resolve_recipients(group, &raw)
+             .map_err(|error| OpError::new("invalid_recipient", error.to_string()))?
+     };
+-    if recipients.is_empty() && raw.is_empty() {
++    if recipients.is_empty() && raw.is_empty() && visibility.is_none() {
+         recipients.push(default_recipient(group).into());
+     }
+     if service_target {
+diff --git a/crates/cccc-mcp/src/argument_normalization.rs b/crates/cccc-mcp/src/argument_normalization.rs
+index 6246356..6912cd3 100644
+--- a/crates/cccc-mcp/src/argument_normalization.rs
++++ b/crates/cccc-mcp/src/argument_normalization.rs
+@@ -30,7 +30,9 @@ pub(crate) fn default_new_message_mode(args: &Map<String, Value>, native: bool)
+         Some(Value::Array(recipients)) => recipients.iter().filter_map(Value::as_str).any(is_user),
+         _ => false,
+     };
+-    if to_user || native { "send" } else { "mail" }
++    let history_only = args.get("visibility").and_then(Value::as_str) == Some("group")
++        && args.get("to").is_none_or(|to| to.as_array().is_some_and(Vec::is_empty));
++    if to_user || native || history_only { "send" } else { "mail" }
+ }
+ 
+ /// A recipient the daemon would drop, such as a number in `to`, is refused rather than ignored,
+diff --git a/crates/cccc-mcp/src/mapping.rs b/crates/cccc-mcp/src/mapping.rs
+index a913af6..70428c4 100644
+--- a/crates/cccc-mcp/src/mapping.rs
++++ b/crates/cccc-mcp/src/mapping.rs
+@@ -634,12 +634,12 @@ mod tests {
+             ),
+             (
+                 "cccc_message_send",
+-                &["dst_instance_id", "reviewed_body"][..],
++                &["dst_instance_id", "reviewed_body", "visibility"][..],
+                 MessageWrite::SendCrossGroup,
+             ),
+             (
+                 "cccc_message_send",
+-                &["reviewed_body"][..],
++                &["reviewed_body", "visibility"][..],
+                 MessageWrite::ConnectSend,
+             ),
+             // `event_id` is the same field as `reply_to`.
+diff --git a/resources/cccc-help.md b/resources/cccc-help.md
+index 1442109..6f2b82f 100644
+--- a/resources/cccc-help.md
++++ b/resources/cccc-help.md
+@@ -7,6 +7,7 @@ Reference for CCCC routes and shared state. How to call a tool is in that tool's
+ This section is authoritative; group guidance is additive.
+ 
+ - Do not send information that cannot change work.
++- Use `cccc_message_history` with your own identity to search group-visible discussion, including messages addressed to other members. Reading a group post does not assign you its work. For local chat, `visibility="group"` shares with the group while `to` selects delivery. An unaddressed group post in send mode wakes nobody. Use `visibility="private"` with named recipients for private chat. Replies inherit their parent's visibility.
+ - `mail` waits in an agent's Inbox and may raise content-free notices. Bootstrap shows a preview; `cccc_inbox_read` consumes it. Broadcast Mail raises no notice.
+ - `send` prompts the recipient now, best effort. `request_reply` also asks named recipients for a reply.
+ - To turn waiting Mail into a prompt or retry a failed delivery, use `cccc_message_deliver` instead of sending a duplicate. A new claim wakes a paused or stopped Group; a conflict or no-op does not. Confirm before retrying an `ambiguous` one.
+diff --git a/resources/mcp_tools.json b/resources/mcp_tools.json
+index 9979251..3cbc885 100644
+--- a/resources/mcp_tools.json
++++ b/resources/mcp_tools.json
+@@ -76,7 +76,7 @@
+   },
+   {
+     "name": "cccc_message_history",
+-    "description": "Read past chat without changing Mail read state. With event_id from a notification, returns that exact message or notice: delivery_text is its full text, and mcp_omitted_fields lists fields already shown there. Without it, lists earlier messages in every mode. Use cccc_inbox_read for routine Mail.",
++    "description": "Read your own messages, messages delivered to you and group-visible chat since joining. Search by sender or query even when you were not addressed. History does not assign work or mark Mail read. With event_id from a notification, returns that exact message or notice: delivery_text is its full text, and mcp_omitted_fields lists fields already shown there. Without it, lists earlier messages in every mode. Use cccc_inbox_read for routine Mail.",
+     "annotations": {
+       "readOnlyHint": true,
+       "destructiveHint": false,
+@@ -187,6 +187,11 @@
+           "type": "string",
+           "description": "Working group ID (optional if CCCC_GROUP_ID is set)"
+         },
++        "visibility": {
++          "type": "string",
++          "enum": ["group", "private"],
++          "description": "Local Group only. group permits every member to search the message. Only to receives it. For a history-only post use mode=send, to=[]. private requires named participants. Omit for legacy delivery."
++        },
+         "actor_id": {
+           "type": "string",
+           "description": "Actor ID; leave it out to act as yourself."
+@@ -465,6 +470,11 @@
+           "type": "string",
+           "description": "Working group ID (optional if CCCC_GROUP_ID is set)"
+         },
++        "visibility": {
++          "type": "string",
++          "enum": ["group", "private"],
++          "description": "Local Group only. Omit to inherit the parent visibility. You may reply privately to public chat. Never widen private or older threads."
++        },
+         "actor_id": {
+           "type": "string",
+           "description": "Actor ID; leave it out to act as yourself."
+@@ -676,6 +686,11 @@
+           "type": "string",
+           "description": "Working group ID (optional if CCCC_GROUP_ID is set)"
+         },
++        "visibility": {
++          "type": "string",
++          "enum": ["group", "private"],
++          "description": "Local Group only. group permits every member to search the message. Only to receives it. For a history-only post use mode=send, to=[]. private requires named participants. Omit for legacy delivery."
++        },
+         "actor_id": {
+           "type": "string",
+           "description": "Actor ID; leave it out to act as yourself."
+diff --git a/web/src/components/MessageBubble.tsx b/web/src/components/MessageBubble.tsx
+index f773592..d1fb4d1 100644
+--- a/web/src/components/MessageBubble.tsx
++++ b/web/src/components/MessageBubble.tsx
+@@ -735,7 +735,8 @@ export const MessageBubble = memo(
+ 
+     const routingMetadata = (
+       <MessageRoutingMetadata
+-        toLabel={toLabel}
++        visibility={msgData?.visibility}
++        toLabel={msgData?.visibility === "group" && !recipients?.length ? "" : toLabel}
+         isMail={isMail}
+         hasSource={hasSource}
+         sourceLabel={sourceLabel}
+diff --git a/web/src/components/messageBubble/MessageRoutingMetadata.tsx b/web/src/components/messageBubble/MessageRoutingMetadata.tsx
+index 9767c06..597c40a 100644
+--- a/web/src/components/messageBubble/MessageRoutingMetadata.tsx
++++ b/web/src/components/messageBubble/MessageRoutingMetadata.tsx
+@@ -1,8 +1,11 @@
+ import { useTranslation } from "react-i18next";
+ import { destinationChipKey } from "../messageBubbleDelegation";
+ import { InboxIcon } from "../Icons";
++import type { ChatVisibility } from "../../types";
++import { LockKeyhole, Users } from "lucide-react";
+ 
+ export function MessageRoutingMetadata({
++  visibility,
+   toLabel,
+   isMail,
+   hasSource,
+@@ -18,6 +21,7 @@ export function MessageRoutingMetadata({
+   messageText,
+   onOpenSource,
+ }: {
++  visibility?: ChatVisibility;
+   toLabel: string;
+   isMail: boolean;
+   hasSource: boolean;
+@@ -40,6 +44,25 @@ export function MessageRoutingMetadata({
+     "inline-flex min-w-0 max-w-full items-center gap-1 rounded-md px-1 py-0.5 text-xs text-[var(--color-text-secondary)]";
+   return (
+     <>
++      {visibility === "private" ? (
++        <span
++          data-message-visibility="private"
++          title={t("visibilityPrivateHint")}
++          className="inline-flex shrink-0 items-center gap-1 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-xs font-medium text-amber-800 dark:text-amber-300"
++        >
++          <LockKeyhole aria-hidden="true" size={11} />
++          {t("visibilityPrivate")}
++        </span>
++      ) : visibility === "group" ? (
++        <span
++          data-message-visibility="group"
++          title={t(recipients ? "visibilityGroupHint" : "visibilityQuiet")}
++          className="inline-flex shrink-0 items-center gap-1 text-xs text-[var(--color-text-secondary)]"
++        >
++          <Users aria-hidden="true" size={12} />
++          {t("visibilityGroup")}
++        </span>
++      ) : null}
+       {recipients && (
+         <span
+           className="min-w-0 max-w-[28ch] truncate text-[var(--color-text-tertiary)]"
+diff --git a/web/src/hooks/chat/chatComposerState.ts b/web/src/hooks/chat/chatComposerState.ts
+index 5ba691b..b3e683e 100644
+--- a/web/src/hooks/chat/chatComposerState.ts
++++ b/web/src/hooks/chat/chatComposerState.ts
+@@ -10,7 +10,7 @@ import type { ApiResponse } from "../../services/api/base";
+ export type FailedSendComposerSnapshot = FailedSend;
+ type EmptyComposerRoute = Pick<
+   ComposerState,
+-  "activeGroupId" | "destGroupId" | "toText" | "messageMode"
++  "activeGroupId" | "destGroupId" | "toText" | "messageMode" | "visibility"
+ >;
+ 
+ /** A late failure belongs to its source Group, not the Group now on screen. */
+@@ -44,6 +44,7 @@ export function captureSendComposerState(
+     quotedPresentationRef: state.quotedPresentationRef,
+     quotedVoiceDocumentRef: state.quotedVoiceDocumentRef,
+     messageMode: state.messageMode,
++    visibility: state.visibility,
+     personEpoch: state.personEpoch,
+   };
+ }
+@@ -53,8 +54,8 @@ export function clearSendComposerState(originGroupId: string): EmptyComposerRout
+   const state = useComposerStore.getState();
+   state.clearComposer();
+   state.clearDraft(originGroupId);
+-  const { activeGroupId, destGroupId, toText, messageMode } = useComposerStore.getState();
+-  return { activeGroupId, destGroupId, toText, messageMode };
++  const { activeGroupId, destGroupId, toText, messageMode, visibility } = useComposerStore.getState();
++  return { activeGroupId, destGroupId, toText, messageMode, visibility };
+ }
+ 
+ export function restoreFailedSendComposerState(
+@@ -75,7 +76,8 @@ export function restoreFailedSendComposerState(
+     composerState.activeGroupId === afterClear.activeGroupId &&
+     composerState.destGroupId === afterClear.destGroupId &&
+     composerState.toText === afterClear.toText &&
+-    composerState.messageMode === afterClear.messageMode
++    composerState.messageMode === afterClear.messageMode &&
++    composerState.visibility === afterClear.visibility
+   ) {
+     composerState.restoreFailedSend(originGroupId, snapshot.id);
+   }
+diff --git a/web/src/hooks/chat/chatMessageSend.ts b/web/src/hooks/chat/chatMessageSend.ts
+index be9d862..4faa35e 100644
+--- a/web/src/hooks/chat/chatMessageSend.ts
++++ b/web/src/hooks/chat/chatMessageSend.ts
+@@ -1,6 +1,7 @@
+ import * as api from "../../services/api";
+ import type {
+   Actor,
++  ChatVisibility,
+   LedgerEvent,
+   MessageRef,
+   MessageMode,
+@@ -50,6 +51,7 @@ export function buildOptimisticMessage(input: {
+   text: string;
+   to: string[];
+   messageMode: MessageMode;
++  visibility?: ChatVisibility;
+   replyTarget: ReplyTarget;
+   refs: MessageRef[];
+   files: File[];
+@@ -70,6 +72,7 @@ export function buildOptimisticMessage(input: {
+     group_id: input.groupId,
+     data: {
+       text: input.text,
++      visibility: input.visibility,
+       to: input.to,
+       message_mode: input.replyTarget
+         ? normalizeReplyMessageMode(input.messageMode)
+@@ -94,6 +97,7 @@ export function retrySendKey(input: {
+   localTo: string[];
+   crossTo: string[];
+   messageMode: MessageMode;
++  visibility?: ChatVisibility;
+   replyTarget: ReplyTarget;
+   refs: MessageRef[];
+   sendPlanTargets: ComposerSendPlanTarget[];
+@@ -104,6 +108,7 @@ export function retrySendKey(input: {
+     input.localTo,
+     input.crossTo,
+     input.messageMode,
++    input.visibility,
+     // The whole target: its quote and a remote parent that a later receipt can fill in are sent.
+     input.replyTarget ?? null,
+     input.refs,
+@@ -118,6 +123,7 @@ export async function dispatchPreparedMessage(input: {
+   crossTo: string[];
+   files: File[];
+   messageMode: MessageMode;
++  visibility?: ChatVisibility;
+   localId: string;
+   refs: MessageRef[];
+   replyTarget: ReplyTarget;
+@@ -126,6 +132,11 @@ export async function dispatchPreparedMessage(input: {
+   uploadSignal?: AbortSignal;
+ }): Promise<{ response: SendMessageResponse; successfulSendCount: number }> {
+   const files = input.files.length > 0 ? input.files : undefined;
++  const options: [AbortSignal?, ChatVisibility?] = input.visibility
++    ? [input.uploadSignal, input.visibility]
++    : input.uploadSignal
++      ? [input.uploadSignal]
++      : [];
+   let response: SendMessageResponse | undefined;
+   let successfulSendCount = 0;
+   const replyMessageMode = normalizeReplyMessageMode(input.messageMode);
+@@ -158,7 +169,7 @@ export async function dispatchPreparedMessage(input: {
+       input.refs,
+       input.replyTarget.text,
+       replyMessageMode,
+-      ...(input.uploadSignal ? ([input.uploadSignal] as const) : []),
++      ...options,
+     );
+     if (response.ok) successfulSendCount += 1;
+   } else {
+@@ -172,7 +183,7 @@ export async function dispatchPreparedMessage(input: {
+         effectiveMessageMode,
+         input.localId,
+         input.refs,
+-        ...(input.uploadSignal ? ([input.uploadSignal] as const) : []),
++        ...options,
+       );
+       if (!response.ok) break;
+       successfulSendCount += 1;
+diff --git a/web/src/hooks/chat/chatVisibility.test.ts b/web/src/hooks/chat/chatVisibility.test.ts
+new file mode 100644
+index 0000000..cb75792
+--- /dev/null
++++ b/web/src/hooks/chat/chatVisibility.test.ts
+@@ -0,0 +1,94 @@
++// @vitest-environment happy-dom
++import { afterEach, describe, expect, it, vi } from "vite-plus/test";
++import type { Actor, LedgerEvent } from "../../types";
++import { sendMessage, replyMessage } from "../../services/api/context";
++import {
++  getRecipientActorIdsForEvent,
++  getStatusRecipientIdsForEvent,
++} from "../../utils/ledgerEventHandlers";
++import { addressedTo, localVisibility } from "./chatVisibility";
++import { buildReplyComposerState } from "../../utils/chatReply";
++
++afterEach(() => vi.unstubAllGlobals());
++
++describe("local chat visibility", () => {
++  it("keeps the scope and actual audience on both JSON and upload routes", async () => {
++    const fetch = vi.fn(
++      async (_url: unknown, _init: RequestInit) =>
++        new Response(JSON.stringify({ ok: true, result: {} }), {
++          headers: { "content-type": "application/json" },
++        }),
++    );
++    vi.stubGlobal("fetch", fetch);
++    for (const scope of ["group", "private"] as const) {
++      for (const files of [undefined, [new File(["test"], "test.txt")]]) {
++        await sendMessage("test", "x", ["dsh"], files, "send", "local_a", [], undefined, scope);
++        await replyMessage(
++          "test",
++          "x",
++          ["dsh"],
++          "parent",
++          files,
++          "local_b",
++          [],
++          "",
++          "send",
++          undefined,
++          scope,
++        );
++        for (const [, init] of fetch.mock.calls.slice(-2)) {
++          if (files) {
++            expect((init.body as FormData).get("visibility")).toBe(scope);
++            expect((init.body as FormData).get("to_json")).toBe('["dsh"]');
++          } else {
++            expect(JSON.parse(String(init.body))).toMatchObject({ visibility: scope, to: ["dsh"] });
++          }
++        }
++      }
++    }
++    expect(fetch).toHaveBeenCalledTimes(8);
++  });
++
++  it("does not count observers as queued or awaiting a receipt", () => {
++    const members = [
++      { id: "lead", role: "foreman" },
++      { id: "dsh", role: "peer" },
++    ] as Actor[];
++    const event = {
++      id: "posted",
++      by: "user",
++      kind: "chat.message",
++      data: { visibility: "group", to: [], text: "FYI" },
++    } as unknown as LedgerEvent;
++    for (const resolver of [getRecipientActorIdsForEvent, getStatusRecipientIdsForEvent]) {
++      expect(resolver(event, members)).toEqual([]);
++      expect(resolver({ ...event, data: { visibility: "group", to: ["dsh"] } }, members)).toEqual([
++        "dsh",
++      ]);
++      expect(resolver({ ...event, data: { to: [] } }, members)).toEqual(["lead", "dsh"]);
++    }
++    const reply = buildReplyComposerState(event, "g", members, null);
++    expect(reply?.toText).toBe("");
++    expect(reply?.replyTarget?.visibility).toBe("group");
++  });
++
++  it("keeps old references, remote mentions and Chet out of local routing", () => {
++    const mention = {
++      actorId: "peer",
++      token: "@peer",
++      start: 0,
++      end: 5,
++      scope: "selected" as const,
++    };
++    expect(addressedTo("lead", [mention], true)).toBe("lead");
++    expect(addressedTo("lead", [{ ...mention, deliver: true, scope: "destination" }], true)).toBe(
++      "lead",
++    );
++    expect(addressedTo("lead", [{ ...mention, deliver: true }], false)).toBe("lead");
++    expect(localVisibility("group", null, ["@chet"], false)).toBeUndefined();
++    expect(localVisibility("group", null, ["peer"], true)).toBeUndefined();
++    expect(
++      localVisibility("group", { eventId: "old", by: "peer", text: "x" }, ["peer"], false),
++    ).toBe("private");
++  });
++});
+diff --git a/web/src/hooks/chat/chatVisibility.ts b/web/src/hooks/chat/chatVisibility.ts
+new file mode 100644
+index 0000000..fb0bfeb
+--- /dev/null
++++ b/web/src/hooks/chat/chatVisibility.ts
+@@ -0,0 +1,47 @@
++import type { ChatVisibility, MessageMode, ReplyTarget } from "../../types";
++import type { ComposerAgentMentionToken } from "../composerGroupMentions";
++import { CHET_SELECTOR } from "../../utils/chetIdentity";
++
++export function addressedTo(to: string, mentions: ComposerAgentMentionToken[], local: boolean) {
++  const selected = to
++    .split(",")
++    .map((id) => id.trim())
++    .filter(Boolean);
++  if (!local || selected.includes(CHET_SELECTOR)) return to;
++  const named = mentions.filter((item) => item.deliver && item.scope === "selected");
++  return Array.from(new Set([...selected, ...named.map((item) => item.actorId)])).join(", ");
++}
++
++export function localVisibility(
++  scope: ChatVisibility,
++  reply: ReplyTarget,
++  recipients: string[],
++  remote: boolean,
++): ChatVisibility | undefined {
++  if (
++    remote ||
++    reply?.crossGroup ||
++    reply?.by?.includes("::") ||
++    reply?.connectInstanceId ||
++    reply?.toChet ||
++    recipients.includes(CHET_SELECTOR)
++  )
++    return undefined;
++  if (reply && reply.visibility !== "group") return "private";
++  return scope;
++}
++
++export function audienceProblem(
++  scope: ChatVisibility | undefined,
++  mode: MessageMode,
++  recipients: string[],
++) {
++  if (!scope) return "";
++  if (
++    scope === "private" &&
++    (!recipients.length || recipients.some((id) => id === "@all" || id === "@peers"))
++  )
++    return "visibilityPrivateRequired";
++  if (!recipients.length && mode !== "send") return "visibilityDeliveryRequired";
++  return "";
++}
+diff --git a/web/src/hooks/composerGroupMentions.ts b/web/src/hooks/composerGroupMentions.ts
+index af666a6..4765cb8 100644
+--- a/web/src/hooks/composerGroupMentions.ts
++++ b/web/src/hooks/composerGroupMentions.ts
+@@ -10,6 +10,8 @@ export interface ComposerGroupMentionToken {
+ }
+ 
+ export interface ComposerAgentMentionToken {
++  /** Only mentions entered as recipients can expand delivery. */
++  deliver?: boolean;
+   actorId: string;
+   token: string;
+   start: number;
+diff --git a/web/src/hooks/useChatTab.recipientMemory.test.tsx b/web/src/hooks/useChatTab.recipientMemory.test.tsx
+index c679e20..cbb18c4 100644
+--- a/web/src/hooks/useChatTab.recipientMemory.test.tsx
++++ b/web/src/hooks/useChatTab.recipientMemory.test.tsx
+@@ -85,6 +85,62 @@ afterEach(async () => {
+ });
+ 
+ describe("composer recipient isolation through actual send callbacks", () => {
++  it("adds local mentions to the displayed audience and drops deselected mentions", async () => {
++    vi.mocked(api.sendMessage).mockResolvedValue({ ok: true, result: {} });
++    const store = useComposerStore.getState();
++    await act(async () => {
++      store.setComposerText("@peer-2 note");
++      store.setComposerAgentMentionTokens([
++        { actorId: "peer-2", token: "@peer-2", scope: "selected", start: 0, end: 7, deliver: true },
++      ]);
++    });
++    expect(chat.toTokens).toEqual(["peer-1", "peer-2"]);
++    await act(async () => chat.toggleRecipient("peer-2"));
++    expect(chat.toTokens).toEqual(["peer-1"]);
++    await act(async () => chat.sendMessage());
++    expect(vi.mocked(api.sendMessage).mock.calls[0][2]).toEqual(["peer-1"]);
++    expect(vi.mocked(api.sendMessage).mock.calls[0][8]).toBe("group");
++  });
++
++  it("keeps a private draft across retries and Group switches and blocks broadening a reply", async () => {
++    vi.mocked(api.sendMessage).mockResolvedValue({
++      ok: false,
++      error: { code: "NETWORK_ERROR", message: "lost" },
++    });
++    await act(async () => useComposerStore.getState().setVisibility("private"));
++    await act(async () => chat.sendMessage());
++    await act(async () => selectGroup("g-b"));
++    expect(useComposerStore.getState().visibility).toBe("group");
++    await act(async () => selectGroup("g-a"));
++    expect(useComposerStore.getState().visibility).toBe("private");
++    await act(async () => chat.sendMessage());
++    const calls = vi.mocked(api.sendMessage).mock.calls;
++    expect(calls[1][8]).toBe("private");
++    expect(calls[1][5]).toBe(calls[0][5]);
++    await act(async () => useComposerStore.getState().setVisibility("group"));
++    await act(async () => chat.sendMessage());
++    expect(calls[2][8]).toBe("group");
++    expect(calls[2][5]).not.toBe(calls[1][5]);
++    await act(async () => {
++      useComposerStore
++        .getState()
++        .setReplyTarget({ eventId: "old", text: "original", by: "peer-1" });
++      useComposerStore.getState().setVisibility("group");
++    });
++    expect(useComposerStore.getState().visibility).toBe("private");
++  });
++
++  it("refuses a missing recipient or a broadcast on a new private message", async () => {
++    await act(async () => {
++      useComposerStore.getState().setVisibility("private");
++      useComposerStore.getState().setToText("");
++    });
++    await act(async () => chat.sendMessage());
++    await act(async () => chat.toggleRecipient("@all"));
++    await act(async () => chat.sendMessage());
++    expect(api.sendMessage).not.toHaveBeenCalled();
++    expect(useComposerStore.getState().composerText).toBe("first message");
++  });
+   it("addresses Chet alone and switches away from Mail before sending", async () => {
+     vi.mocked(api.sendMessage).mockResolvedValue({ ok: true, result: {} });
+     await act(async () => useComposerStore.getState().setMessageMode("mail"));
+diff --git a/web/src/hooks/useChatTab.retrySend.test.tsx b/web/src/hooks/useChatTab.retrySend.test.tsx
+index b9a756b..1d13f66 100644
+--- a/web/src/hooks/useChatTab.retrySend.test.tsx
++++ b/web/src/hooks/useChatTab.retrySend.test.tsx
+@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+ import { useTaskViewStore } from "../features/taskView/taskViewStore";
+ import * as api from "../services/api";
+ import { useComposerStore, useGroupStore, useUIStore } from "../stores";
++import { groupViewCache } from "../stores/groupStoreCore";
+ import { useChatOutboxStore } from "../stores/chatOutboxStore";
+ import {
+   completeCanonicalOutboxReconciliation,
+@@ -73,6 +74,8 @@ async function send(text?: string) {
+ 
+ beforeEach(async () => {
+   vi.clearAllMocks();
++  // The fixture reuses event IDs. History-only sends no longer open a streaming bucket.
++  groupViewCache.clear();
+   vi.mocked(api.searchChatMessages).mockResolvedValue({
+     ok: true,
+     result: { events: [], count: 0, has_more: false },
+@@ -642,7 +645,16 @@ it("does not reuse the ID when a remote reply changes its parent", async () => {
+   expect(retried).not.toBe(failed);
+ });
+ 
++it("posts in group history without creating a placeholder when nobody was selected", async () => {
++  vi.mocked(api.sendMessage).mockImplementationOnce(async (...args) => accepted(String(args[5])));
++  await send("FYI");
++  expect(vi.mocked(api.sendMessage).mock.calls[0][2]).toEqual([]);
++  expect(vi.mocked(api.sendMessage).mock.calls[0][8]).toBe("group");
++  expect(useGroupStore.getState().chatByGroup["g-a"]?.streamingEvents ?? []).toEqual([]);
++});
++
+ it("adds no queued reply placeholder when the daemon returns the accepted message", async () => {
++  await act(async () => useComposerStore.getState().setToText("codex-1"));
+   vi.mocked(api.sendMessage)
+     .mockResolvedValueOnce(lost)
+     .mockImplementationOnce(async (...args) => ({
+@@ -657,7 +669,8 @@ it("adds no queued reply placeholder when the daemon returns the accepted messag
+ });
+ 
+ it("keeps the queued reply placeholder for an ordinary accepted send", async () => {
+-  // Control for the replay case above: this harness does create placeholders.
++  // Target this member to exercise a real placeholder.
++  await act(async () => useComposerStore.getState().setToText("codex-1"));
+   vi.mocked(api.sendMessage).mockImplementationOnce(async (...args) => accepted(String(args[5])));
+   await send("ship it");
+   const streaming = useGroupStore.getState().chatByGroup["g-a"]?.streamingEvents ?? [];
+@@ -665,6 +678,7 @@ it("keeps the queued reply placeholder for an ordinary accepted send", async ()
+ });
+ 
+ it("keeps a real stream that arrives before the duplicate response", async () => {
++  await act(async () => useComposerStore.getState().setToText("codex-1"));
+   let finish!: (value: ReturnType<typeof accepted> & { result: { duplicate: boolean } }) => void;
+   vi.mocked(api.sendMessage)
+     .mockResolvedValueOnce(lost)
+@@ -724,7 +738,12 @@ it.each([
+     await act(async () =>
+       useComposerStore
+         .getState()
+-        .setReplyTarget({ eventId: "traced", by: "peer", text: "second version" }),
++        .setReplyTarget({
++          eventId: "traced",
++          by: "peer",
++          text: "second version",
++          visibility: "group",
++        }),
+     );
+     await act(async () => useComposerStore.getState().setComposerText("thanks"));
+     let sending!: Promise<void>;
+diff --git a/web/src/hooks/useChatTab.ts b/web/src/hooks/useChatTab.ts
+index e3b8531..45b7ee3 100644
+--- a/web/src/hooks/useChatTab.ts
++++ b/web/src/hooks/useChatTab.ts
+@@ -41,6 +41,7 @@ import {
+   isSendResultUnknown,
+ } from "../utils/chatSend";
+ import { CHET_SELECTOR, chetGeneration } from "../utils/chetIdentity";
++import { addressedTo, audienceProblem, localVisibility } from "./chat/chatVisibility";
+ import { messageModeForRecipients } from "../stores/composerMessageMode";
+ import { parseSlashCommandInput } from "../utils/slashCommands";
+ import { useSlashCommands, type SlashDispatchMessageOptions } from "./useSlashCommands";
+@@ -365,11 +366,8 @@ export function useChatTab({
+ 
+   const resolveAssistantTargets = useCallback(
+     (tokens: string[]): Actor[] => {
+-      const normalized = tokens.map((token) => String(token || "").trim()).filter((token) => token);
++      const effectiveTokens = tokens.map((token) => String(token || "").trim()).filter(Boolean);
+       const resolved = new Map<string, Actor>();
+-      const policy = groupSettings?.default_send_to || "foreman";
+-      const effectiveTokens =
+-        normalized.length > 0 ? normalized : policy === "foreman" ? ["@foreman"] : ["@all"];
+       const allActors = actors.filter((actor) => {
+         const actorId = String(actor.id || "").trim();
+         const internalKind = String(actor.internal_kind || "").trim();
+@@ -407,7 +405,7 @@ export function useChatTab({
+         (actor) => String(actor.runtime || "").trim() === "codex",
+       );
+     },
+-    [actors, groupSettings?.default_send_to],
++    [actors],
+   );
+ 
+   // Recipient parsing accepts tokens selected from either the current group or
+@@ -442,11 +440,24 @@ export function useChatTab({
+     return getEffectiveComposerDestGroupId(destGroupId, activeGroupId, selectedGroupId);
+   }, [destGroupId, activeGroupId, selectedGroupId]);
+ 
+-  // Parse toText into validated tokens
++  const addressedText = useMemo(
++    () =>
++      addressedTo(
++        toText,
++        composerAgentMentionTokens,
++        !replyTarget?.crossGroup &&
++          !replyTarget?.connectInstanceId &&
++          !replyTarget?.toChet &&
++          (!sendGroupId || sendGroupId === selectedGroupId),
++      ),
++    [toText, composerAgentMentionTokens, replyTarget, sendGroupId, selectedGroupId],
++  );
++
++  // Parse the same audience for the recipient chips and the actual send.
+   const toTokens = useMemo(() => {
+     if (replyTarget?.crossGroup) return [];
+     return buildComposerSendRecipientTokens({
+-      toText,
++      toText: addressedText,
+       isCrossGroup: !!sendGroupId && !!selectedGroupId && sendGroupId !== selectedGroupId,
+       validRecipientSet,
+       crossGroupValidRecipientSet,
+@@ -456,14 +467,14 @@ export function useChatTab({
+     replyTarget,
+     sendGroupId,
+     selectedGroupId,
+-    toText,
++    addressedText,
+     validRecipientSet,
+   ]);
+ 
+   const unavailableRecipients = useMemo(
+     () =>
+       unavailableComposerRecipients({
+-        toText,
++        toText: addressedText,
+         isCrossGroup: !!sendGroupId && !!selectedGroupId && sendGroupId !== selectedGroupId,
+         replyTarget,
+         validRecipientSet,
+@@ -474,7 +485,7 @@ export function useChatTab({
+       replyTarget,
+       selectedGroupId,
+       sendGroupId,
+-      toText,
++      addressedText,
+       validRecipientSet,
+     ],
+   );
+@@ -492,7 +503,7 @@ export function useChatTab({
+     mentionTriggerIndex,
+   );
+ 
+-  // Message-body mentions are text helpers: @ autocompletes names/references, # adds delegation hints.
++  // Local @mentions address members. References in other Groups remain separate.
+   const mentionSuggestions = useMemo(() => {
+     const mentionActors = remoteMention
+       ? remoteMention.actors
+@@ -760,8 +771,15 @@ export function useChatTab({
+         ),
+       ];
+       const idx = cur.findIndex((x) => x === t);
+-      if (idx >= 0) {
+-        const next = cur.slice(0, idx).concat(cur.slice(idx + 1));
++      const fromMention =
++        !cur.includes(CHET_SELECTOR) &&
++        useComposerStore
++          .getState()
++          .composerAgentMentionTokens.some(
++            (item) => item.scope === "selected" && item.deliver && item.actorId === t,
++          );
++      if (idx >= 0 || fromMention) {
++        const next = cur.filter((id) => id !== t);
+         setComposerAgentMentionTokens((tokens) =>
+           tokens.filter((mention) => mention.scope !== "selected" || mention.actorId !== t),
+         );
+@@ -770,6 +788,8 @@ export function useChatTab({
+         // Chet is a separate audience domain and cannot be mixed with Actors.
+         const next =
+           t === CHET_SELECTOR ? [t] : cur.filter((item) => item !== CHET_SELECTOR).concat(t);
++        if (t === CHET_SELECTOR)
++          setComposerAgentMentionTokens((items) => items.filter((item) => !item.deliver));
+         setToText(next.join(", "));
+       }
+     },
+@@ -777,8 +797,9 @@ export function useChatTab({
+   );
+ 
+   const clearRecipients = useCallback(() => {
++    setComposerAgentMentionTokens((items) => items.filter((item) => !item.deliver));
+     setToText("");
+-  }, [setToText]);
++  }, [setToText, setComposerAgentMentionTokens]);
+ 
+   const syncMentionRecipientsFromComposerText = useCallback(
+     (textOrUpdater: string | ((prev: string) => string)) => {
+@@ -1256,7 +1277,16 @@ export function useChatTab({
+     const isCrossGroup = !!thread || routingSnapshot.isCrossGroup;
+     // A fixed reply has no editable recipients. Live member lists must
+     // not change the retry key or turn it into a local optimistic send.
+-    const toTextSnapshot = thread ? "" : composerStateSnapshot.toText;
++    const toTextSnapshot = thread
++      ? ""
++      : addressedTo(
++          composerStateSnapshot.toText,
++          pruneComposerAgentMentionTokens({
++            text: composerStateSnapshot.composerText,
++            tokens: composerStateSnapshot.composerAgentMentionTokens,
++          }),
++          !isCrossGroup && !replyTargetSnapshot?.toChet && !replyTargetSnapshot?.connectInstanceId,
++        );
+     const localToTokensSnapshot = buildComposerSendRecipientTokens({
+       toText: toTextSnapshot,
+       isCrossGroup: false,
+@@ -1346,7 +1376,19 @@ export function useChatTab({
+       localToTokensSnapshot,
+       !!replyTargetSnapshot?.toChet,
+     );
++    const visibility = localVisibility(
++      composerStateSnapshot.visibility,
++      replyTargetSnapshot,
++      localToTokensSnapshot,
++      !sendsLocal,
++    );
++    const problem = audienceProblem(visibility, messageModeSnapshot, localToTokensSnapshot);
++    if (problem) {
++      showError(t(problem));
++      return;
++    }
+     const assistantTargets =
++      localToTokensSnapshot.length > 0 &&
+       sendsLocal &&
+       !sendsCrossGroup &&
+       !replyTargetSnapshot?.connectInstanceId &&
+@@ -1361,6 +1403,7 @@ export function useChatTab({
+       localTo: localToTokensSnapshot,
+       crossTo: crossToTokensSnapshot,
+       messageMode: messageModeSnapshot,
++      visibility,
+       replyTarget: replyTargetSnapshot,
+       refs: composedRefs,
+       sendPlanTargets,
+@@ -1442,6 +1485,7 @@ export function useChatTab({
+             text: txt,
+             to: localToTokensSnapshot,
+             messageMode: messageModeSnapshot,
++            visibility,
+             replyTarget: replyTargetSnapshot,
+             refs: composedRefs,
+             files: composerFilesSnapshot,
+@@ -1487,6 +1531,7 @@ export function useChatTab({
+         crossTo: crossToTokensSnapshot,
+         files: composerFilesSnapshot,
+         messageMode: messageModeSnapshot,
++        visibility,
+         localId,
+         refs: composedRefs,
+         replyTarget: replyTargetSnapshot,
+diff --git a/web/src/hooks/useComposerDraftKeep.ts b/web/src/hooks/useComposerDraftKeep.ts
+index 6129f04..7b89b37 100644
+--- a/web/src/hooks/useComposerDraftKeep.ts
++++ b/web/src/hooks/useComposerDraftKeep.ts
+@@ -38,6 +38,7 @@ useComposerStore.subscribe((state, previous) => {
+     state.composerFiles !== previous.composerFiles ||
+     state.toText !== previous.toText ||
+     state.messageMode !== previous.messageMode ||
++    state.visibility !== previous.visibility ||
+     state.replyTarget !== previous.replyTarget ||
+     state.quotedPresentationRef !== previous.quotedPresentationRef ||
+     state.quotedVoiceDocumentRef !== previous.quotedVoiceDocumentRef ||
+diff --git a/web/src/i18n/locales/en/chat.json b/web/src/i18n/locales/en/chat.json
+index 8971e5c..11b0d8c 100644
+--- a/web/src/i18n/locales/en/chat.json
++++ b/web/src/i18n/locales/en/chat.json
+@@ -1,4 +1,15 @@
+ {
++  "visibilityLabel": "Message visibility",
++  "visibilityGroup": "Group",
++  "visibilityPrivate": "Private",
++  "visibilityGroupHint": "Searchable by all members. Only selected or @mentioned members are notified.",
++  "visibilityQuiet": "Visible to the group. No recipients selected, so nobody wakes up.",
++  "visibilityMailHint": "Visible to the group. Only recipients receive Mail.",
++  "visibilityPrivateHint": "Only the sender and named recipients can find this in member history.",
++  "visibilityLocked": "This thread stays with the original participants.",
++  "visibilityPrivateRequired": "Choose specific recipients for private chat. Avoid @all and @peers.",
++  "visibilityDeliveryRequired": "Choose a recipient or switch to Send.",
++  "visibilityPrivateThread": "Private replies must stay with the original participants.",
+   "notifications": {
+     "groupNotFound": "Group not found: {{groupId}}",
+     "groupsUnavailable": "Could not load groups.",
+@@ -315,7 +326,7 @@
+   "modeSendDesc": "Deliver now",
+   "modeSendReply": "Send + Reply",
+   "modeSendReplyDesc": "Deliver now and request a concrete reply",
+-  "modeSendReplyRequiresConcrete": "Remove @all and @peers, or clear recipients to ask the Foreman",
++  "modeSendReplyRequiresConcrete": "Choose a member or @foreman. Reply requests cannot target @all or @peers.",
+   "retiredRecipients": "{{names}}: Cursor CLI has been retired, so delivery to them is on hold.",
+   "retiredRecipientsAction": "Open settings",
+   "answerReceiptSelected": "Selected {{id}}: ",
+diff --git a/web/src/i18n/locales/ja/chat.json b/web/src/i18n/locales/ja/chat.json
+index 15b9fa0..091eb0d 100644
+--- a/web/src/i18n/locales/ja/chat.json
++++ b/web/src/i18n/locales/ja/chat.json
+@@ -1,4 +1,15 @@
+ {
++  "visibilityLabel": "公開範囲",
++  "visibilityGroup": "グループ公開",
++  "visibilityPrivate": "非公開",
++  "visibilityGroupHint": "全員が検索でき、選択または @ で指定したメンバーだけに通知します。",
++  "visibilityQuiet": "全員が検索できます。宛先がない場合は誰も起動しません。",
++  "visibilityMailHint": "全員が検索でき、宛先のみにメールが届きます。",
++  "visibilityPrivateHint": "送信者と指定した宛先だけが履歴を検索できます。",
++  "visibilityLocked": "元の参加者に限定して返信します。",
++  "visibilityPrivateRequired": "非公開では @all や @peers を使わず、メンバーを指定してください。",
++  "visibilityDeliveryRequired": "宛先を指定するか、通常送信に切り替えてください。",
++  "visibilityPrivateThread": "元の参加者のみに返信できます。",
+   "notifications": {
+     "groupNotFound": "グループが見つかりません：{{groupId}}",
+     "groupsUnavailable": "グループを読み込めませんでした。",
+@@ -311,7 +322,7 @@
+   "modeSendDesc": "今すぐ配信",
+   "modeSendReply": "送信 + 返信",
+   "modeSendReplyDesc": "今すぐ配信し、具体的な返信を依頼",
+-  "modeSendReplyRequiresConcrete": "@all と @peers を外すか、宛先をクリアしてフォアマンに返信を依頼してください",
++  "modeSendReplyRequiresConcrete": "メンバーまたは @foreman を選んでください。返信依頼には @all や @peers は使えません。",
+   "retiredRecipients": "{{names}} の Cursor CLI は廃止されたため、配信を保留しています。",
+   "retiredRecipientsAction": "設定を開く",
+   "answerReceiptSelected": "選択 {{id}}：",
+diff --git a/web/src/i18n/locales/zh/chat.json b/web/src/i18n/locales/zh/chat.json
+index 9f25ee8..79bceea 100644
+--- a/web/src/i18n/locales/zh/chat.json
++++ b/web/src/i18n/locales/zh/chat.json
+@@ -1,4 +1,15 @@
+ {
++  "visibilityLabel": "消息可见范围",
++  "visibilityGroup": "组内公开",
++  "visibilityPrivate": "私聊",
++  "visibilityGroupHint": "全组可查，只唤醒选中或 @ 的成员",
++  "visibilityQuiet": "全组可查。未选成员，不唤醒任何人",
++  "visibilityMailHint": "全组可查，只有收件人收到邮件",
++  "visibilityPrivateHint": "只有发送者和指定收件人能在成员历史中查看",
++  "visibilityLocked": "原消息未公开，回复仅限原对话成员",
++  "visibilityPrivateRequired": "私聊请指定成员，不能选择 @all 或 @peers",
++  "visibilityDeliveryRequired": "请先选收件人，或改用普通发送",
++  "visibilityPrivateThread": "私聊只能回复原对话成员，请检查收件人。",
+   "notifications": {
+     "groupNotFound": "找不到工作组：{{groupId}}",
+     "groupsUnavailable": "无法加载工作组。",
+@@ -315,7 +326,7 @@
+   "modeSendDesc": "立即投递",
+   "modeSendReply": "发送 + 回复",
+   "modeSendReplyDesc": "立即投递并要求具体回复",
+-  "modeSendReplyRequiresConcrete": "移除 @all 和 @peers，或清除收件人以请领班回复",
++  "modeSendReplyRequiresConcrete": "选择具体成员或 @foreman，要求回复不能使用 @all 或 @peers",
+   "retiredRecipients": "{{names}} 用的 Cursor CLI 已退役，暂缓向其投递。",
+   "retiredRecipientsAction": "打开设置",
+   "answerReceiptSelected": "已选 {{id}}：",
+diff --git a/web/src/pages/chat/ChatComposer.mobile.test.tsx b/web/src/pages/chat/ChatComposer.mobile.test.tsx
+index ac415b5..7de7d45 100644
+--- a/web/src/pages/chat/ChatComposer.mobile.test.tsx
++++ b/web/src/pages/chat/ChatComposer.mobile.test.tsx
+@@ -468,8 +468,12 @@ it("names a retired recipient under the recipients and opens its settings", asyn
+   document.body.append(host);
+   const root = createRoot(host);
+   try {
+-    // No recipient reaches the Foreman, which is retired.
++    // Nobody is addressed until explicitly selected.
+     await act(async () => root.render(<Harness actors={[foreman, peer]} />));
++    expect(host.querySelector("[data-composer-retired-recipients]")).toBeNull();
++    await act(async () =>
++      root.render(<Harness key="lead" actors={[foreman, peer]} initialTokens={["@foreman"]} />),
++    );
+     const notice = host.querySelector("[data-composer-retired-recipients]");
+     expect(notice?.textContent).toContain("retiredRecipients");
+     await act(async () => notice!.querySelector("button")!.click());
+diff --git a/web/src/pages/chat/ChatComposer.tsx b/web/src/pages/chat/ChatComposer.tsx
+index 9b628ac..6e43ebd 100644
+--- a/web/src/pages/chat/ChatComposer.tsx
++++ b/web/src/pages/chat/ChatComposer.tsx
+@@ -76,6 +76,8 @@ import {
+   readConsumedSuggestedUserMessageIds,
+ } from "../../utils/suggestedUserMessage";
+ import { ComposerRecipientsRow } from "./ComposerRecipientsRow";
++import { ComposerVisibilityRow } from "./ComposerVisibilityRow";
++import { audienceProblem, localVisibility } from "../../hooks/chat/chatVisibility";
+ import { useComposerTextareaAutoResize } from "./useComposerTextareaAutoResize";
+ import { mergeVoiceComposerDraftText } from "./voice-secretary/voiceComposerDraftRouting";
+ import { useShortTouchViewport } from "../../hooks/useShortTouchViewport";
+@@ -286,6 +288,8 @@ export function ChatComposer({
+   // The draft text is owned here, not by ChatTab: only the composer needs a
+   // re-render per keystroke.
+   const composerText = useComposerStore((s) => s.composerText);
++  const selectedVisibility = useComposerStore((s) => s.visibility);
++  const setVisibility = useComposerStore((s) => s.setVisibility);
+   const isWebAdmin = useUIStore((s) => s.isWebAdmin);
+   const composerHistoryRef = useRef<ComposerHistorySession | null>(null);
+   const [showModeMenu, setShowModeMenu] = useState(false);
+@@ -446,6 +450,7 @@ export function ChatComposer({
+     insertTextAtSelection,
+   } = useComposerMentionInput({
+     text: composerText,
++    memberIds: actors.map((actor) => actor.id),
+     composerRef,
+     setText: setComposerText,
+     setGroupTokens: setComposerGroupMentionTokens,
+@@ -853,7 +858,15 @@ export function ChatComposer({
+     !!replyTarget?.toChet,
+   );
+   const requestReplyRecipientsReady = hasConcreteReplyRecipients(toTokens);
++  const visibility = localVisibility(
++    selectedVisibility,
++    replyTarget,
++    toTokens,
++    !!destGroupId && destGroupId !== selectedGroupId,
++  );
++  const visibilityProblem = audienceProblem(visibility, effectiveMessageMode, toTokens);
+   const canSend =
++    !visibilityProblem &&
+     !sendInFlight &&
+     (!prefixOnlyDraft || composerFiles.length > 0) &&
+     getComposerCanSend({
+@@ -930,12 +943,14 @@ export function ChatComposer({
+   // Send + Reply needs concrete recipients; say why Send is off where the recipients are chosen.
+   const replyRecipientsBlocked =
+     effectiveMessageMode === "request_reply" && !requestReplyRecipientsReady;
+-  const sendButtonTitle = replyRecipientsBlocked
+-    ? t("modeSendReplyRequiresConcrete")
+-    : t("sendMessageWithShortcut", {
+-        shortcut: sendShortcutLabel,
+-        defaultValue: "Send message ({{shortcut}})",
+-      });
++  const sendButtonTitle = visibilityProblem
++    ? t(visibilityProblem)
++    : replyRecipientsBlocked
++      ? t("modeSendReplyRequiresConcrete")
++      : t("sendMessageWithShortcut", {
++          shortcut: sendShortcutLabel,
++          defaultValue: "Send message ({{shortcut}})",
++        });
+   const composerTextLayout = classNames(
+     "whitespace-pre-wrap break-words",
+     compactViewport ? "py-2" : "py-3",
+@@ -990,10 +1005,10 @@ export function ChatComposer({
+   const visibleUnavailableRecipients =
+     selectedGroupActorsHydrating || recipientActorsBusy ? [] : unavailableRecipients;
+   // Delivery to a member on a retired runtime is on hold; say so where the recipients are
+-  // chosen, with the way to switch. With no recipient chosen, the message goes to the Foreman.
++  // chosen, with the way to switch.
+   const retiredRecipients = useMemo(() => {
+     if (thread || (destGroupId && destGroupId !== selectedGroupId)) return [];
+-    const toForeman = toTokens.length === 0 || toTokens.includes("@foreman");
++    const toForeman = toTokens.includes("@foreman");
+     return actors.filter(
+       (actor) =>
+         actor.runtime_retired === true &&
+@@ -1221,6 +1236,16 @@ export function ChatComposer({
+         {/* Integrated composer */}
+         <div className="flex flex-col">
+           <div className="relative flex min-w-0 flex-1 flex-col" data-composer-inner>
++            {visibility && (
++              <ComposerVisibilityRow
++                scope={visibility}
++                mode={effectiveMessageMode}
++                recipients={toTokens}
++                onChange={setVisibility}
++                locked={!!replyTarget && replyTarget.visibility !== "group"}
++                disabled={sendInFlight || !selectedGroupId}
++              />
++            )}
+             {!thread && (
+               <ComposerRecipientsRow
+                 isDark={isDark}
+diff --git a/web/src/pages/chat/ComposerVisibilityRow.tsx b/web/src/pages/chat/ComposerVisibilityRow.tsx
+new file mode 100644
+index 0000000..8eac6a5
+--- /dev/null
++++ b/web/src/pages/chat/ComposerVisibilityRow.tsx
+@@ -0,0 +1,81 @@
++import { LockKeyhole, Users } from "lucide-react";
++import { useTranslation } from "react-i18next";
++import type { ChatVisibility, MessageMode } from "../../types";
++import { audienceProblem } from "../../hooks/chat/chatVisibility";
++import { classNames } from "../../utils/classNames";
++
++export function ComposerVisibilityRow({
++  scope,
++  mode,
++  recipients,
++  onChange,
++  locked,
++  disabled,
++}: {
++  scope: ChatVisibility;
++  mode: MessageMode;
++  recipients: string[];
++  onChange: (scope: ChatVisibility) => void;
++  locked: boolean;
++  disabled: boolean;
++}) {
++  const { t } = useTranslation("chat");
++  const problem = audienceProblem(scope, mode, recipients);
++  const hint =
++    problem ||
++    (locked
++      ? "visibilityLocked"
++      : scope === "private"
++        ? "visibilityPrivateHint"
++        : !recipients.length
++          ? "visibilityQuiet"
++          : mode === "mail"
++            ? "visibilityMailHint"
++            : "visibilityGroupHint");
++  return (
++    <div
++      data-composer-visibility={scope}
++      className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 pt-2 pb-1"
++    >
++      <div
++        role="group"
++        aria-label={t("visibilityLabel")}
++        className="flex shrink-0 items-center gap-0.5 rounded-lg border border-[var(--glass-border)] p-0.5"
++      >
++        {(["group", "private"] as const).map((option) => {
++          const active = scope === option;
++          const Icon = option === "private" ? LockKeyhole : Users;
++          return (
++            <button
++              key={option}
++              type="button"
++              aria-pressed={active}
++              disabled={disabled || (option === "group" && locked)}
++              onClick={() => onChange(option)}
++              className={classNames(
++                "inline-flex min-h-7 items-center gap-1 rounded-md px-2 text-xs font-medium transition-colors disabled:cursor-default focus-visible:outline-2",
++                active
++                  ? option === "private"
++                    ? "bg-amber-500/15 text-amber-800 dark:text-amber-300"
++                    : "bg-[var(--glass-accent-bg)] text-[var(--color-text-primary)]"
++                  : "text-[var(--color-text-secondary)] enabled:hover:bg-[var(--glass-tab-bg-hover)] disabled:opacity-45",
++              )}
++            >
++              <Icon size={13} aria-hidden="true" />
++              {t(option === "private" ? "visibilityPrivate" : "visibilityGroup")}
++            </button>
++          );
++        })}
++      </div>
++      <span
++        aria-live="polite"
++        className={classNames(
++          "min-w-32 flex-1 text-xs leading-relaxed",
++          problem ? "text-[var(--color-accent-danger)]" : "text-[var(--color-text-secondary)]",
++        )}
++      >
++        {t(hint)}
++      </span>
++    </div>
++  );
++}
+diff --git a/web/src/pages/chat/useComposerMentionInput.templates.test.tsx b/web/src/pages/chat/useComposerMentionInput.templates.test.tsx
+index 22f2803..7debc18 100644
+--- a/web/src/pages/chat/useComposerMentionInput.templates.test.tsx
++++ b/web/src/pages/chat/useComposerMentionInput.templates.test.tsx
+@@ -14,6 +14,7 @@ const originalExecCommand = Object.getOwnPropertyDescriptor(document, "execComma
+ let host: HTMLDivElement;
+ let root: ReturnType<typeof createRoot>;
+ let insert: (text: string) => void;
++let mentionInput: ReturnType<typeof useComposerMentionInput>;
+ 
+ function setter<T>(read: () => T, write: (value: T) => void): Dispatch<SetStateAction<T>> {
+   return (value) => write(typeof value === "function" ? (value as (old: T) => T)(read()) : value);
+@@ -24,6 +25,7 @@ function Fixture() {
+   const input = useRef<HTMLTextAreaElement>(null);
+   const api = useComposerMentionInput({
+     text,
++    memberIds: ["dsh"],
+     composerRef: input,
+     setText: setter(
+       () => useComposerStore.getState().composerText,
+@@ -45,6 +47,7 @@ function Fixture() {
+     setTargetGroupId: noop,
+     updateMenuPosition: noop,
+   });
++  mentionInput = api;
+   insert = (value) =>
+     api.insertTextAtSelection(value, (next, caret) => api.updateText(next, caret, caret));
+   return (
+@@ -103,6 +106,40 @@ async function prepare(text: string, start: number, end = start) {
+   return input;
+ }
+ 
++it("addresses an explicitly chosen member by ID even when their displayed name differs", async () => {
++  await prepare("@ds", 3);
++  await act(async () =>
++    mentionInput.selectMention({ kind: "agent", value: "dsh", label: "DeepSeek" }),
++  );
++  expect(useComposerStore.getState().composerAgentMentionTokens).toMatchObject([
++    { actorId: "dsh", deliver: true, scope: "selected" },
++  ]);
++});
++
++it("recognizes an ID typed after Chinese text and removes it when edited", async () => {
++  await prepare("请@ds", 4);
++  await act(async () => {
++    mentionInput.updateText("请@dsh", 5, 5, "insertText");
++  });
++  expect(useComposerStore.getState().composerAgentMentionTokens[0]?.deliver).toBe(true);
++  await act(async () => {
++    mentionInput.updateText("请@dshx", 6, 6, "insertText");
++  });
++  expect(useComposerStore.getState().composerAgentMentionTokens).toEqual([]);
++});
++
++it.each([
++  ["name@dsh", "insertText"],
++  ["@all", "insertFromPaste"],
++  ["@dsh", "insertFromPaste"],
++])("does not deliver a reference in %s via %s", async (text, kind) => {
++  await prepare("", 0);
++  await act(async () => {
++    mentionInput.updateText(text, text.length, text.length, kind);
++  });
++  expect(useComposerStore.getState().composerAgentMentionTokens).toEqual([]);
++});
++
+ it("inserts multiline text at the remembered caret without changing the rest of the draft", async () => {
+   const input = await prepare("before after", 7);
+   await act(async () => insert("line 1\n  line 2\n"));
+diff --git a/web/src/pages/chat/useComposerMentionInput.ts b/web/src/pages/chat/useComposerMentionInput.ts
+index f01797b..99d7968 100644
+--- a/web/src/pages/chat/useComposerMentionInput.ts
++++ b/web/src/pages/chat/useComposerMentionInput.ts
+@@ -25,6 +25,7 @@ import {
+ 
+ type Options = {
+   text: string;
++  memberIds?: readonly string[];
+   composerRef: RefObject<HTMLTextAreaElement | null>;
+   setText: Dispatch<SetStateAction<string>>;
+   setGroupTokens: Dispatch<SetStateAction<ComposerGroupMentionToken[]>>;
+@@ -41,6 +42,7 @@ type Options = {
+ 
+ export function useComposerMentionInput({
+   text,
++  memberIds = [],
+   composerRef,
+   setText,
+   setGroupTokens,
+@@ -153,7 +155,41 @@ export function useComposerMentionInput({
+     const liveAgents = pruneComposerAgentMentionTokens({ text: value, tokens: rebasedAgents });
+     setText(value);
+     setGroupTokens(retainComposerMentionSuffix(value, rebasedGroups, liveGroups, trigger?.end));
+-    setAgentTokens(retainComposerMentionSuffix(value, rebasedAgents, liveAgents, trigger?.end));
++    let addressed = retainComposerMentionSuffix(value, rebasedAgents, liveAgents, trigger?.end);
++    // Only an explicit selection or an ID typed in this editor is a delivery
++    // instruction. Pasted logs, email addresses and restored text are inert.
++    if (
++      trigger?.kind === "agent" &&
++      inputType === "insertText" &&
++      trigger.filter &&
++      !addressed.some((mention) => mention.start === trigger.start)
++    ) {
++      const raw = value.slice(trigger.start, trigger.end);
++      const id = memberIds.includes(trigger.filter)
++        ? trigger.filter
++        : ["@all", "@peers", "@foreman"].includes(raw)
++          ? raw
++          : "";
++      const context = resolveControlledComposerMentionContext({
++        text: value,
++        atIndex: trigger.start,
++        tokens: liveGroups,
++      });
++      if (id && context.scope === "selected") {
++        const token = createComposerAgentMentionToken({
++          actorId: id,
++          token: raw,
++          start: trigger.start,
++          scope: context.scope,
++        });
++        if (token)
++          addressed = pruneComposerAgentMentionTokens({
++            text: value,
++            tokens: [...addressed, { ...token, deliver: true }],
++          });
++      }
++    }
++    setAgentTokens(addressed);
+     selectionRef.current = { text: value, start: caret, end: caret };
+     return caret;
+   };
+@@ -236,7 +272,11 @@ export function useComposerMentionInput({
+         start: next.tokenStart,
+         scope: context.scope,
+       });
+-      if (token) agents = [...agents, token];
++      if (token)
++        agents = [
++          ...agents.filter((item) => item.start !== token.start),
++          { ...token, deliver: true },
++        ];
+     } else if (selected.kind === "group") {
+       const token = createComposerGroupMentionToken({
+         groupId: selected.value,
+diff --git a/web/src/pages/chat/voice-secretary/voiceComposerDraftRouting.ts b/web/src/pages/chat/voice-secretary/voiceComposerDraftRouting.ts
+index 32550c8..e0b4f02 100644
+--- a/web/src/pages/chat/voice-secretary/voiceComposerDraftRouting.ts
++++ b/web/src/pages/chat/voice-secretary/voiceComposerDraftRouting.ts
+@@ -80,6 +80,7 @@ export function routeVoiceTextToComposerGroup(input: {
+       quotedPresentationRef: draft?.quotedPresentationRef || null,
+       quotedVoiceDocumentRef: draft?.quotedVoiceDocumentRef || null,
+       messageMode: draft?.messageMode || state.preferredMessageMode,
++      visibility: draft?.visibility ?? "private",
+     };
+   });
+   return { status: changed ? "changed" : "draft" };
+diff --git a/web/src/services/api/context.ts b/web/src/services/api/context.ts
+index 443bc35..e6b367c 100644
+--- a/web/src/services/api/context.ts
++++ b/web/src/services/api/context.ts
+@@ -15,6 +15,7 @@ import type {
+   GroupSettings,
+   LedgerEvent,
+   MessageAttachment,
++  ChatVisibility,
+   MessageMode,
+   MessageRef,
+   TaskChecklistItem,
+@@ -792,6 +793,7 @@ export async function sendMessage(
+   clientId = "",
+   refs?: MessageRef[],
+   signal?: AbortSignal,
++  visibility?: ChatVisibility,
+ ) {
+   if (files && files.length > 0) {
+     const tooLarge = attachmentLimitError(files);
+@@ -802,6 +804,7 @@ export async function sendMessage(
+     form.append("to_json", JSON.stringify(to));
+     form.append("path", "");
+     form.append("message_mode", messageMode);
++    if (visibility) form.append("visibility", visibility);
+     if (clientId) form.append("client_id", clientId);
+     if (refs && refs.length > 0) form.append("refs_json", JSON.stringify(refs));
+     for (const file of files) form.append("files", file);
+@@ -815,6 +818,7 @@ export async function sendMessage(
+       to,
+       path: "",
+       message_mode: messageMode,
++      visibility,
+       client_id: clientId,
+       refs: refs || [],
+     }),
+@@ -895,6 +899,7 @@ export async function replyMessage(
+   quoteText = "",
+   messageMode: "send" | "mail" = "send",
+   signal?: AbortSignal,
++  visibility?: ChatVisibility,
+ ) {
+   if (files && files.length > 0) {
+     const tooLarge = attachmentLimitError(files);
+@@ -905,6 +910,7 @@ export async function replyMessage(
+     form.append("to_json", JSON.stringify(to));
+     form.append("reply_to", replyTo);
+     form.append("message_mode", messageMode);
++    if (visibility) form.append("visibility", visibility);
+     if (quoteText) form.append("quote_text", quoteText);
+     if (clientId) form.append("client_id", clientId);
+     if (refs && refs.length > 0) form.append("refs_json", JSON.stringify(refs));
+@@ -919,6 +925,7 @@ export async function replyMessage(
+       to,
+       reply_to: replyTo,
+       message_mode: messageMode,
++      visibility,
+       quote_text: quoteText,
+       client_id: clientId,
+       refs: refs || [],
+diff --git a/web/src/stores/composerDraftKeep.test.ts b/web/src/stores/composerDraftKeep.test.ts
+index 5b75aa6..6d6658d 100644
+--- a/web/src/stores/composerDraftKeep.test.ts
++++ b/web/src/stores/composerDraftKeep.test.ts
+@@ -108,11 +108,19 @@ describe("webIdentityKey", () => {
+ });
+ 
+ describe("which drafts are kept", () => {
++  it("keeps private drafts private and restores pre-upgrade drafts conservatively", () => {
++    const saved = entry("g-a", draft({ composerText: "sensitive", visibility: "private" }))!;
++    expect(parseComposerDraftEntry(saved, KEY, "g-a")?.visibility).toBe("private");
++    const legacy = JSON.parse(saved);
++    delete legacy.visibility;
++    expect(parseComposerDraftEntry(JSON.stringify(legacy), KEY, "g-a")?.visibility).toBe("private");
++  });
+   it("keeps text with its recipients, send mode and mentions, and reads them back unchanged", () => {
+     const value = draft({
+       composerText: "@codex-1 please check #ops",
+       toText: "codex-1",
+       messageMode: "request_reply",
++      visibility: "group",
+       composerAgentMentionTokens: [
+         { actorId: "codex-1", token: "@codex-1", start: 0, end: 8, scope: "selected" },
+       ],
+diff --git a/web/src/stores/composerDraftKeep.ts b/web/src/stores/composerDraftKeep.ts
+index 5376d0d..d5d098c 100644
+--- a/web/src/stores/composerDraftKeep.ts
++++ b/web/src/stores/composerDraftKeep.ts
+@@ -4,7 +4,7 @@ import {
+   type ComposerAgentMentionToken,
+   type ComposerGroupMentionToken,
+ } from "../hooks/composerGroupMentions";
+-import type { WebAccessSession } from "../types";
++import type { ChatVisibility, WebAccessSession } from "../types";
+ import type { ComposerMessageMode } from "./composerMessageMode";
+ import type { ComposerState, GroupDraft } from "./useComposerStore";
+ 
+@@ -21,6 +21,7 @@ const MESSAGE_MODES: readonly ComposerMessageMode[] = ["send", "request_reply",
+ 
+ type StoredDraft = {
+   v: 1;
++  visibility?: ChatVisibility;
+   key: string;
+   text: string;
+   toText: string;
+@@ -38,6 +39,7 @@ type DraftFields = Pick<
+   | "quotedPresentationRef"
+   | "quotedVoiceDocumentRef"
+   | "messageMode"
++  | "visibility"
+   | "destGroupId"
+   | "retryCandidate"
+   | "composerAgentMentionTokens"
+@@ -77,8 +79,16 @@ function storedDraftFor(
+     text,
+     toText: draft.toText,
+     messageMode: draft.messageMode,
++    visibility: draft.visibility ?? "private",
+     agentMentions: (draft.composerAgentMentionTokens ?? []).map(
+-      ({ actorId, token, start, end, scope }) => ({ actorId, token, start, end, scope }),
++      ({ actorId, token, start, end, scope, deliver }) => ({
++        actorId,
++        token,
++        start,
++        end,
++        scope,
++        deliver,
++      }),
+     ),
+     groupMentions: groupMentions.map(({ groupId: mentionGroupId, token, start, end }) => ({
+       groupId: mentionGroupId,
+@@ -137,6 +147,7 @@ function agentMentions(value: unknown): ComposerAgentMentionToken[] | null {
+       start: item.start,
+       end: item.end,
+       scope: item.scope,
++      ...(item.deliver === true ? { deliver: true } : {}),
+     });
+   }
+   return mentions;
+@@ -194,6 +205,7 @@ export function parseComposerDraftEntry(
+     quotedPresentationRef: null,
+     quotedVoiceDocumentRef: null,
+     messageMode: messageMode as ComposerMessageMode,
++    visibility: value.visibility === "group" ? "group" : "private",
+     destGroupId: groupId,
+     retryCandidate: null,
+     composerAgentMentionTokens: liveAgents,
+diff --git a/web/src/stores/useComposerStore.ts b/web/src/stores/useComposerStore.ts
+index 3cc89ce..d58b636 100644
+--- a/web/src/stores/useComposerStore.ts
++++ b/web/src/stores/useComposerStore.ts
+@@ -6,6 +6,7 @@ import type {
+ } from "../hooks/composerGroupMentions";
+ import type {
+   AssistantVoiceDocument,
++  ChatVisibility,
+   PresentationMessageRef,
+   ReplyTarget,
+   VoiceDocumentMessageRef,
+@@ -54,6 +55,7 @@ function composerFieldsForDraft(
+     composerFiles: draft?.composerFiles || [],
+     toText: draft?.toText ?? state.normalToTextByGroup[groupId] ?? "",
+     replyTarget: draft?.replyTarget || null,
++    visibility: draft?.visibility ?? ((draft ? "private" : "group") as ChatVisibility),
+     quotedPresentationRef: draft?.quotedPresentationRef || null,
+     quotedVoiceDocumentRef: draft?.quotedVoiceDocumentRef || null,
+     messageMode: draft?.replyTarget
+@@ -66,6 +68,7 @@ function composerFieldsForDraft(
+ }
+ 
+ export interface GroupDraft {
++  visibility?: ChatVisibility;
+   /** Explicit delivery destination, which may differ from the draft's owning Group. */
+   destGroupId?: string;
+   retryCandidate?: RetryCandidate | null;
+@@ -105,6 +108,8 @@ interface RetryCandidate {
+ }
+ 
+ export interface ComposerState {
++  visibility: ChatVisibility;
++  setVisibility: (scope: ChatVisibility) => void;
+   composerGroupMentionTokens: ComposerGroupMentionToken[];
+   composerAgentMentionTokens: ComposerAgentMentionToken[];
+   setComposerGroupMentionTokens: (
+@@ -224,6 +229,13 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
+   quotedPresentationRef: null,
+   quotedVoiceDocumentRef: null,
+   messageMode: initialMessageMode,
++  visibility: "group",
++  setVisibility: (visibility) =>
++    set((state) =>
++      visibility === "group" && state.replyTarget && state.replyTarget.visibility !== "group"
++        ? state
++        : { visibility },
++    ),
+   destGroupId: "",
+   personEpoch: 0,
+   drafts: {},
+@@ -283,7 +295,13 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
+   setReplyTarget: (target) =>
+     set((state) => {
+       if (target) {
+-        return { replyTarget: target, messageMode: "send" };
++        // A private draft stays private, even when attached to a public thread.
++        const visibility =
++          target.visibility === "group" &&
++          !(state.visibility === "private" && hasComposerDraft(state))
++            ? "group"
++            : "private";
++        return { replyTarget: target, messageMode: "send", visibility };
+       }
+       const activeGroupId = String(state.activeGroupId || "").trim();
+       const normalToText = activeGroupId ? state.normalToTextByGroup[activeGroupId] : undefined;
+@@ -383,6 +401,7 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
+       const hasContent =
+         composerText.length > 0 ||
+         state.composerFiles.length > 0 ||
++        state.visibility === "private" ||
+         state.replyTarget ||
+         state.quotedPresentationRef ||
+         state.quotedVoiceDocumentRef;
+@@ -400,6 +419,7 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
+           quotedPresentationRef: state.quotedPresentationRef,
+           quotedVoiceDocumentRef: state.quotedVoiceDocumentRef,
+           messageMode: state.messageMode,
++          visibility: state.visibility,
+         };
+       } else {
+         delete newDrafts[normalizedFromGroupId];
+@@ -431,6 +451,7 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
+             !hasUserComposerDraft(state) &&
+             state.toText === "" &&
+             state.messageMode === initialMessageMode &&
++            state.visibility === "group" &&
+             isLocalDestination(state);
+           if (untouched) {
+             active = composerFieldsForDraft(state, groupId, draft);
+@@ -521,6 +542,7 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
+       quotedPresentationRef: snapshot.quotedPresentationRef,
+       quotedVoiceDocumentRef: snapshot.quotedVoiceDocumentRef,
+       messageMode: snapshot.messageMode,
++      visibility: snapshot.visibility ?? "private",
+       destGroupId: snapshot.destGroupId,
+       retryCandidate: snapshot.retryKey
+         ? {
+@@ -570,6 +592,7 @@ export function confirmComposerSend(groupId: string, clientId: string): void {
+     draft.destGroupId === original.destGroupId &&
+     draft.toText === original.toText &&
+     draft.messageMode === original.messageMode &&
++    draft.visibility === original.visibility &&
+     draft.replyTarget === original.replyTarget &&
+     draft.quotedPresentationRef === original.quotedPresentationRef &&
+     draft.quotedVoiceDocumentRef === original.quotedVoiceDocumentRef;
+diff --git a/web/src/styles/chatComposer.css b/web/src/styles/chatComposer.css
+index da0261d..506c534 100644
+--- a/web/src/styles/chatComposer.css
++++ b/web/src/styles/chatComposer.css
+@@ -6,6 +6,7 @@
+   grid-template-columns: 44px 44px minmax(0, 1fr) 44px;
+   align-items: center;
+ }
++[data-composer-compact="true"] [data-composer-visibility],
+ [data-composer-compact="true"] [data-composer-recipient-row],
+ [data-composer-compact="true"] [data-voice-mobile-status-slot]:empty,
+ [data-composer-compact="true"] [data-composer-send-control],
+diff --git a/web/src/types.ts b/web/src/types.ts
+index d2ed962..3d11d30 100644
+--- a/web/src/types.ts
++++ b/web/src/types.ts
+@@ -209,6 +209,7 @@ export type HeadlessPreviewSession = {
+ };
+ 
+ // Chat message payload
++export type ChatVisibility = "group" | "private";
+ export type MessageMode = "send" | "request_reply" | "mail";
+ 
+ // The canonical Connect envelope fields needed by message status projections.
+@@ -231,6 +232,7 @@ export type UserReplyRequestStatus = {
+ };
+ 
+ export type ChatMessageData = {
++  visibility?: ChatVisibility;
+   connect_message?: ConnectMessageRouting;
+   /** Host-written; "voice_relay" marks a user message the Group voice relay composed. */
+   origin?: string;
+@@ -767,6 +769,7 @@ export type RuntimeInfo = {
+ };
+ 
+ export type ReplyTarget = {
++  visibility?: ChatVisibility;
+   eventId: string;
+   by: string;
+   text: string;
+diff --git a/web/src/utils/chatReply.ts b/web/src/utils/chatReply.ts
+index 8cb1421..db2f70b 100644
+--- a/web/src/utils/chatReply.ts
++++ b/web/src/utils/chatReply.ts
+@@ -139,7 +139,7 @@ export function buildReplyComposerState(
+         ? [by]
+         : originalTo.length > 0
+           ? originalTo
+-          : policy === "foreman"
++          : data?.visibility !== "group" && policy === "foreman"
+             ? ["@foreman"]
+             : [];
+   // Named Chet only where the message row names it; otherwise the bare principal shows.
+@@ -155,6 +155,7 @@ export function buildReplyComposerState(
+     replyTarget: {
+       eventId: replyEventId,
+       by: replyBy,
++      ...(data?.visibility ? { visibility: data.visibility } : {}),
+       text: quotePreview(messageText),
+       ...(by === CHET_PRINCIPAL && !correctsAnswer ? { toChet: true } : {}),
+     },
+diff --git a/web/src/utils/chatSend.ts b/web/src/utils/chatSend.ts
+index d004b0c..5cc6a74 100644
+--- a/web/src/utils/chatSend.ts
++++ b/web/src/utils/chatSend.ts
+@@ -29,6 +29,10 @@ export function formatSendMessageError(args: {
+   if (isSendResultUnknown(code)) {
+     return args.t("sendResultUnknown");
+   }
++  if (code === "invalid_recipient" && message.includes("Private replies"))
++    return args.t("visibilityPrivateThread");
++  if (code === "invalid_visibility" && message.includes("thread"))
++    return args.t("visibilityLocked");
+   if (code === "attachment_too_large") return args.t("attachmentsTooLarge");
+   const formatted = formatDaemonError({ code, message });
+   return formatted || args.t("sendFailed", { defaultValue: "Failed to send message." });
+diff --git a/web/src/utils/ledgerEventHandlers.ts b/web/src/utils/ledgerEventHandlers.ts
+index 1d2410c..f60b727 100644
+--- a/web/src/utils/ledgerEventHandlers.ts
++++ b/web/src/utils/ledgerEventHandlers.ts
+@@ -140,6 +140,7 @@ export function getRecipientActorIdsForEvent(ev: LedgerEvent, actors: Actor[]):
+ 
+   const by = String(ev.by || "").trim();
+ 
++  if (tokenSet.size === 0 && msgData?.visibility) return [];
+   if (tokenSet.size === 0 || tokenSet.has("@all")) {
+     return actorIds.filter((id) => id !== by);
+   }
+@@ -189,6 +190,7 @@ export function getStatusRecipientIdsForEvent(ev: LedgerEvent, actors: Actor[]):
+ 
+   const out = new Set<string>();
+ 
++  if (tokenSet.size === 0 && msgData?.visibility) return [];
+   if (tokenSet.size === 0 || tokenSet.has("@all")) {
+     for (const id of actorIds) {
+       if (id && id !== by) out.add(id);

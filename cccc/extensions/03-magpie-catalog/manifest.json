@@ -1,0 +1,24 @@
+{
+  "id": "03-magpie-catalog",
+  "title": "Magpie 分层目录、跨线路搜索与成员思考强度",
+  "version": "1.0.0",
+  "base": "0.4.91",
+  "requires": [
+    "01-live-models"
+  ],
+  "files": [
+    "crates/cccc-daemon/src/ops/codex_voice_analyst/live_models.rs",
+    "crates/cccc-daemon/src/ops/codex_voice_analyst/tests/unit.rs",
+    "crates/cccc-daemon/src/ops/local_headless/supervisor.rs",
+    "crates/cccc-daemon/src/ops/magpie.rs",
+    "crates/cccc-daemon/src/ops/runtime_state.rs",
+    "crates/cccc-daemon/src/session_owner/backend.rs",
+    "crates/cccc-daemon/src/session_owner/facade.rs",
+    "crates/cccc-daemon/src/session_owner/protocol.rs",
+    "web/src/components/headless/LiveModelMenu.tsx",
+    "web/src/components/headless/LiveModelPicker.test.tsx",
+    "web/src/components/headless/LiveModelPicker.tsx",
+    "web/src/components/headless/liveModelCatalog.ts"
+  ],
+  "sha256": "64700063a349e06bb75747e921ccf972c135f9583799c05711bf9a8b33fde063"
+}

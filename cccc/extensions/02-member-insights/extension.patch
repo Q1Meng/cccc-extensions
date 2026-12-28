@@ -1,0 +1,2578 @@
+diff --git a/crates/cccc-web/src/routes/antigravity_usage.rs b/crates/cccc-web/src/routes/antigravity_usage.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/cccc-web/src/routes/antigravity_usage.rs
+@@ -0,0 +1,555 @@
++use axum::Router;
++use axum::extract::{Extension, Path, Query, State};
++use axum::routing::get;
++use cccc_contracts::ActorRuntime;
++use cccc_core::GroupStore;
++use chrono::{DateTime, Utc};
++use serde::{Deserialize, Deserializer, Serialize};
++use serde_json::{Value, json};
++use std::collections::{BTreeMap, HashMap};
++use std::path::{Path as FsPath, PathBuf};
++use std::process::Stdio;
++use std::sync::{Arc, Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++use crate::AppState;
++use crate::api::{ApiError, ApiResult, success};
++use crate::auth::Principal;
++
++const CACHE_TTL: Duration = Duration::from_secs(60);
++const REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
++const CLI_TIMEOUT: Duration = Duration::from_secs(20);
++const MAX_GROUPS: usize = 16;
++const MAX_BUCKETS_PER_GROUP: usize = 16;
++
++#[derive(Debug, Deserialize)]
++struct UsageQuery {
++    #[serde(default, deserialize_with = "deserialize_flag")]
++    refresh: bool,
++    #[serde(default, deserialize_with = "deserialize_flag")]
++    cached_only: bool,
++}
++
++fn deserialize_flag<'de, D>(deserializer: D) -> Result<bool, D::Error>
++where
++    D: Deserializer<'de>,
++{
++    let value = Option::<String>::deserialize(deserializer)?;
++    let Some(raw) = value else {
++        return Ok(false);
++    };
++    match raw.trim().to_ascii_lowercase().as_str() {
++        "" | "0" | "false" | "no" => Ok(false),
++        "1" | "true" | "yes" => Ok(true),
++        _ => Err(serde::de::Error::custom("expected boolean flag")),
++    }
++}
++
++#[derive(Debug, Clone, Serialize, PartialEq)]
++struct UsageBucket {
++    id: String,
++    name: String,
++    window: String,
++    remaining_fraction: f64,
++    remaining_percent: u8,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    reset_time: Option<String>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    description: Option<String>,
++}
++
++#[derive(Debug, Clone, Serialize, PartialEq)]
++struct UsageGroup {
++    name: String,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    description: Option<String>,
++    buckets: Vec<UsageBucket>,
++}
++
++#[derive(Debug, Clone, PartialEq)]
++struct ParsedUsage {
++    description: Option<String>,
++    groups: Vec<UsageGroup>,
++}
++
++#[derive(Debug, Clone)]
++struct CachedUsage {
++    parsed: ParsedUsage,
++    fetched_at: DateTime<Utc>,
++    captured: Instant,
++}
++
++type CacheKey = (PathBuf, Option<PathBuf>);
++type CacheSlot = Arc<tokio::sync::Mutex<Option<CachedUsage>>>;
++
++fn cache_slots() -> &'static Mutex<HashMap<CacheKey, CacheSlot>> {
++    static SLOTS: OnceLock<Mutex<HashMap<CacheKey, CacheSlot>>> = OnceLock::new();
++    SLOTS.get_or_init(Mutex::default)
++}
++
++fn cache_slot(key: &CacheKey) -> Result<CacheSlot, ApiError> {
++    let mut map = cache_slots().lock().map_err(|_| {
++        ApiError::unavailable("antigravity_usage_unavailable", "额度缓存锁不可用，请重试")
++    })?;
++    Ok(Arc::clone(
++        map.entry(key.clone())
++            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))),
++    ))
++}
++
++pub fn routes() -> Router<AppState> {
++    Router::new().route(
++        "/api/v1/groups/{group_id}/actors/{actor_id}/antigravity/usage",
++        get(get_usage),
++    )
++}
++
++async fn get_usage(
++    State(state): State<AppState>,
++    Path((group_id, actor_id)): Path<(String, String)>,
++    Query(query): Query<UsageQuery>,
++    Extension(principal): Extension<Principal>,
++) -> ApiResult {
++    if state.web_mode.is_read_only() {
++        return Err(ApiError::forbidden_code(
++            "read_only",
++            "只读模式下不可查看本机 Antigravity 订阅额度",
++        ));
++    }
++    if !principal.is_admin || !principal.allows(&group_id) {
++        return Err(ApiError::forbidden(
++            "需要管理员权限且有该群组访问权才能查看 Antigravity 订阅额度",
++        ));
++    }
++    let store = GroupStore::new(state.home.clone())
++        .map_err(|_| ApiError::unavailable("group_store_unavailable", "无法读取群组配置"))?;
++    let group = store
++        .load(&group_id)
++        .map_err(|_| ApiError::not_found("未找到指定群组"))?;
++    let actor = group
++        .actors
++        .iter()
++        .find(|item| item.id == actor_id)
++        .ok_or_else(|| ApiError::not_found("未找到指定成员"))?
++        .clone();
++    if actor.runtime != ActorRuntime::Antigravity {
++        return Err(ApiError::bad("订阅额度仅支持 Antigravity 成员"));
++    }
++
++    let agy_program = resolve_agy_executable(&actor.command, &actor.env).ok_or_else(|| {
++        ApiError::unavailable(
++            "antigravity_cli_not_found",
++            "未找到官方 agy CLI，请先安装 Antigravity CLI 并确认位于 PATH 或 CCCC 目录",
++        )
++    })?;
++    let home_dir = cccc_runtime::resolve_antigravity_home(FsPath::new("."), &actor.env, false);
++    let key = (agy_program.clone(), home_dir);
++    let slot = cache_slot(&key)?;
++
++    // Single-flight per (executable, home): concurrent callers share one CLI invocation.
++    let mut guard = slot.lock().await;
++    if let Some(cached) = guard.as_ref() {
++        let age = cached.captured.elapsed();
++        let fresh_enough = if query.refresh {
++            age < REFRESH_COOLDOWN
++        } else {
++            age < CACHE_TTL
++        };
++        if fresh_enough || query.cached_only {
++            return Ok(success(usage_payload(cached, true, age >= CACHE_TTL)));
++        }
++    } else if query.cached_only {
++        return Ok(success(json!({
++            "source": "agy_cli",
++            "fetched_at": Value::Null,
++            "cached": false,
++            "stale": false,
++            "cache_ttl_seconds": CACHE_TTL.as_secs(),
++            "groups": [],
++        })));
++    }
++
++    let parsed = run_agy_usage(&agy_program, &actor.env).await?;
++    let snapshot = CachedUsage {
++        parsed,
++        fetched_at: Utc::now(),
++        captured: Instant::now(),
++    };
++    *guard = Some(snapshot.clone());
++    Ok(success(usage_payload(&snapshot, false, false)))
++}
++
++fn usage_payload(snapshot: &CachedUsage, cached: bool, stale: bool) -> Value {
++    json!({
++        "source": "agy_cli",
++        "fetched_at": snapshot.fetched_at.to_rfc3339(),
++        "cached": cached,
++        "stale": stale,
++        "cache_ttl_seconds": CACHE_TTL.as_secs(),
++        "description": snapshot.parsed.description,
++        "groups": snapshot.parsed.groups,
++    })
++}
++
++fn is_agy_binary_name(path: &FsPath) -> bool {
++    path.file_stem()
++        .and_then(|value| value.to_str())
++        .is_some_and(|stem| stem.eq_ignore_ascii_case("agy"))
++}
++
++fn resolve_from_path_var(path_var: &std::ffi::OsStr) -> Option<PathBuf> {
++    let candidates: &[&str] = if cfg!(windows) {
++        &["agy.exe", "agy.cmd", "agy.bat", "agy"]
++    } else {
++        &["agy"]
++    };
++    for dir in std::env::split_paths(path_var) {
++        for name in candidates {
++            let candidate = dir.join(name);
++            if candidate.is_file() {
++                return Some(candidate);
++            }
++        }
++    }
++    None
++}
++
++fn resolve_agy_executable(
++    command: &[String],
++    actor_env: &BTreeMap<String, String>,
++) -> Option<PathBuf> {
++    if let Some(first) = command.first().map(|s| s.trim()).filter(|s| !s.is_empty()) {
++        let candidate = PathBuf::from(first);
++        if is_agy_binary_name(&candidate) && candidate.is_file() {
++            return Some(candidate);
++        }
++    }
++    if let Ok(exe) = std::env::current_exe()
++        && let Some(dir) = exe.parent()
++    {
++        let sibling_names: &[&str] = if cfg!(windows) {
++            &["agy.exe", "agy.cmd", "agy"]
++        } else {
++            &["agy"]
++        };
++        for name in sibling_names {
++            let candidate = dir.join(name);
++            if candidate.is_file() {
++                return Some(candidate);
++            }
++        }
++    }
++    if let Some(actor_path) = actor_env
++        .iter()
++        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
++        .map(|(_, value)| value)
++        && let Some(found) = resolve_from_path_var(std::ffi::OsStr::new(actor_path))
++    {
++        return Some(found);
++    }
++    if let Some(inherited) = std::env::var_os("PATH")
++        && let Some(found) = resolve_from_path_var(&inherited)
++    {
++        return Some(found);
++    }
++    None
++}
++
++fn safe_locator_env(actor_env: &BTreeMap<String, String>) -> Vec<(String, String)> {
++    const ALLOWED: &[&str] = &[
++        "HOME",
++        "USERPROFILE",
++        "APPDATA",
++        "LOCALAPPDATA",
++        "XDG_CONFIG_HOME",
++        "PATH",
++    ];
++    actor_env
++        .iter()
++        .filter(|(key, value)| {
++            !value.is_empty()
++                && ALLOWED
++                    .iter()
++                    .any(|allowed| key.eq_ignore_ascii_case(allowed))
++        })
++        .map(|(key, value)| (key.clone(), value.clone()))
++        .collect()
++}
++
++async fn run_agy_usage(
++    program: &FsPath,
++    actor_env: &BTreeMap<String, String>,
++) -> Result<ParsedUsage, ApiError> {
++    let mut cmd = tokio::process::Command::new(program);
++    cmd.args(["usage", "--json"])
++        .stdin(Stdio::null())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::piped())
++        .kill_on_drop(true);
++    for (key, value) in safe_locator_env(actor_env) {
++        cmd.env(key, value);
++    }
++    #[cfg(windows)]
++    {
++        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
++        cmd.creation_flags(CREATE_NO_WINDOW);
++    }
++
++    let child = cmd.spawn().map_err(|error| {
++        if error.kind() == std::io::ErrorKind::NotFound {
++            ApiError::unavailable(
++                "antigravity_cli_not_found",
++                "未找到官方 agy CLI，请先安装 Antigravity CLI 并确认位于 PATH 或 CCCC 目录",
++            )
++        } else {
++            ApiError::unavailable(
++                "antigravity_usage_spawn_failed",
++                "启动官方 agy CLI 读取额度失败，请稍后重试",
++            )
++        }
++    })?;
++
++    let output = tokio::time::timeout(CLI_TIMEOUT, child.wait_with_output())
++        .await
++        .map_err(|_| {
++            ApiError::unavailable(
++                "antigravity_usage_timeout",
++                "读取 Antigravity 官方额度超时，请稍后重试",
++            )
++        })?
++        .map_err(|_| {
++            ApiError::unavailable(
++                "antigravity_usage_failed",
++                "读取 Antigravity 官方额度失败，请稍后重试",
++            )
++        })?;
++
++    if !output.status.success() {
++        return Err(classify_cli_failure(&output.stdout, &output.stderr));
++    }
++    let stdout = String::from_utf8_lossy(&output.stdout);
++    parse_agy_usage_json(&stdout).map_err(|reason| {
++        if reason.is_auth {
++            ApiError::unavailable(
++                "antigravity_auth_required",
++                "Antigravity CLI 尚未登录或登录已过期，请先运行 agy login 登录后刷新",
++            )
++        } else {
++            ApiError::unavailable(
++                "antigravity_usage_parse_failed",
++                "官方 agy CLI 未返回可识别的额度数据，请检查版本或稍后重试",
++            )
++        }
++    })
++}
++
++fn classify_cli_failure(stdout: &[u8], stderr: &[u8]) -> ApiError {
++    let combined = format!(
++        "{}\n{}",
++        String::from_utf8_lossy(stderr),
++        String::from_utf8_lossy(stdout)
++    )
++    .to_ascii_lowercase();
++    if looks_like_auth_error(&combined) {
++        return ApiError::unavailable(
++            "antigravity_auth_required",
++            "Antigravity CLI 尚未登录或登录已过期，请先运行 agy login 登录后刷新",
++        );
++    }
++    ApiError::unavailable(
++        "antigravity_usage_failed",
++        "官方 agy CLI 返回异常，无法读取 Antigravity 额度，请稍后重试",
++    )
++}
++
++fn looks_like_auth_error(text_lower: &str) -> bool {
++    text_lower.contains("unauthenticated")
++        || text_lower.contains("not logged in")
++        || text_lower.contains("not signed in")
++        || text_lower.contains("agy login")
++        || text_lower.contains("sign in")
++        || text_lower.contains("authentication required")
++}
++
++#[derive(Debug)]
++struct ParseFailure {
++    is_auth: bool,
++}
++
++fn trim_capped(value: Option<&str>, max_chars: usize) -> Option<String> {
++    let trimmed = value?.trim();
++    if trimmed.is_empty() {
++        return None;
++    }
++    Some(trimmed.chars().take(max_chars).collect())
++}
++
++fn parse_agy_usage_json(raw: &str) -> Result<ParsedUsage, ParseFailure> {
++    let trimmed = raw.trim();
++    let doc: Value = serde_json::from_str(trimmed).map_err(|_| ParseFailure {
++        is_auth: looks_like_auth_error(&trimmed.to_ascii_lowercase()),
++    })?;
++    if let Some(status) = doc.get("status").and_then(Value::as_str)
++        && !status.eq_ignore_ascii_case("SUCCESS")
++    {
++        let err_hint = doc
++            .get("error")
++            .and_then(Value::as_str)
++            .unwrap_or_default()
++            .to_ascii_lowercase();
++        return Err(ParseFailure {
++            is_auth: looks_like_auth_error(&err_hint),
++        });
++    }
++    let data = doc
++        .get("command")
++        .and_then(|command| command.get("data"))
++        .ok_or(ParseFailure { is_auth: false })?;
++    let raw_groups = data
++        .get("groups")
++        .and_then(Value::as_array)
++        .ok_or(ParseFailure { is_auth: false })?;
++
++    let mut groups = Vec::new();
++    for raw_group in raw_groups.iter().take(MAX_GROUPS) {
++        let Some(name) = trim_capped(raw_group.get("name").and_then(Value::as_str), 120) else {
++            continue;
++        };
++        let description = trim_capped(raw_group.get("description").and_then(Value::as_str), 400);
++        let mut buckets = Vec::new();
++        for (idx, raw_bucket) in raw_group
++            .get("buckets")
++            .and_then(Value::as_array)
++            .into_iter()
++            .flatten()
++            .take(MAX_BUCKETS_PER_GROUP)
++            .enumerate()
++        {
++            let Some(fraction) = raw_bucket
++                .get("remaining_fraction")
++                .and_then(Value::as_f64)
++                .filter(|v| v.is_finite())
++            else {
++                continue;
++            };
++            let clamped = fraction.clamp(0.0, 1.0);
++            let percent = (clamped * 100.0).round().clamp(0.0, 100.0) as u8;
++            let window = trim_capped(raw_bucket.get("window").and_then(Value::as_str), 32)
++                .unwrap_or_else(|| format!("window-{idx}"));
++            let id = trim_capped(raw_bucket.get("id").and_then(Value::as_str), 80)
++                .unwrap_or_else(|| format!("{name}-{window}-{idx}"));
++            let bucket_name = trim_capped(raw_bucket.get("name").and_then(Value::as_str), 120)
++                .unwrap_or_else(|| window.clone());
++            let reset_time = raw_bucket
++                .get("reset_time")
++                .and_then(Value::as_str)
++                .map(str::trim)
++                .filter(|value| !value.is_empty())
++                .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
++                .map(|dt| dt.with_timezone(&Utc).to_rfc3339());
++            let bucket_desc =
++                trim_capped(raw_bucket.get("description").and_then(Value::as_str), 300);
++            buckets.push(UsageBucket {
++                id,
++                name: bucket_name,
++                window,
++                remaining_fraction: clamped,
++                remaining_percent: percent,
++                reset_time,
++                description: bucket_desc,
++            });
++        }
++        if !buckets.is_empty() {
++            groups.push(UsageGroup {
++                name,
++                description,
++                buckets,
++            });
++        }
++    }
++
++    if groups.is_empty() {
++        return Err(ParseFailure { is_auth: false });
++    }
++    Ok(ParsedUsage {
++        description: trim_capped(data.get("description").and_then(Value::as_str), 600),
++        groups,
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn parses_official_agy_usage_json_and_strips_extra_fields() {
++        let raw = r#"{
++            "conversation_id": "secret-conv",
++            "account_email": "private@example.com",
++            "status": "SUCCESS",
++            "command": {
++                "name": "usage",
++                "data": {
++                    "description": "Shared quota",
++                    "groups": [
++                        {
++                            "name": "Gemini Models",
++                            "description": "Gemini Neon, Gemini Helium",
++                            "buckets": [
++                                {
++                                    "id": "gemini-weekly",
++                                    "name": "Weekly Limit Remaining",
++                                    "window": "weekly",
++                                    "remaining_fraction": 0.94125,
++                                    "reset_time": "2027-01-02T22:10:08Z",
++                                    "description": "Refreshes in 6 days"
++                                },
++                                {
++                                    "id": "gemini-5h",
++                                    "name": "Five Hour Limit Remaining",
++                                    "window": "5h",
++                                    "remaining_fraction": 1.25,
++                                    "reset_time": "not-a-timestamp"
++                                }
++                            ]
++                        }
++                    ]
++                }
++            }
++        }"#;
++        let parsed = parse_agy_usage_json(raw).expect("valid official usage json");
++        assert_eq!(parsed.groups.len(), 1);
++        assert_eq!(parsed.groups[0].name, "Gemini Models");
++        assert_eq!(parsed.groups[0].buckets.len(), 2);
++        assert_eq!(parsed.groups[0].buckets[0].remaining_percent, 94);
++        assert_eq!(
++            parsed.groups[0].buckets[0].reset_time.as_deref(),
++            Some("2027-01-02T22:10:08+00:00")
++        );
++        // Out-of-range fraction clamped to 100%, invalid reset_time dropped.
++        assert_eq!(parsed.groups[0].buckets[1].remaining_percent, 100);
++        assert_eq!(parsed.groups[0].buckets[1].reset_time, None);
++
++        let serialized = serde_json::to_string(&parsed.groups).expect("serialize groups");
++        assert!(!serialized.contains("secret-conv"));
++        assert!(!serialized.contains("private@example.com"));
++    }
++
++    #[test]
++    fn classifies_auth_errors_without_leaking_raw_stderr() {
++        let error = classify_cli_failure(
++            b"",
++            b"Error: user unauthenticated, token=sk-secret-value please run agy login",
++        );
++        assert_eq!(error.code(), "antigravity_auth_required");
++        assert!(!error.message().contains("sk-secret-value"));
++    }
++
++    #[test]
++    fn validates_agy_binary_name_strictly() {
++        assert!(is_agy_binary_name(FsPath::new("agy")));
++        assert!(is_agy_binary_name(FsPath::new(r"E:\CCCC\agy.exe")));
++        assert!(!is_agy_binary_name(FsPath::new("powershell.exe")));
++        assert!(!is_agy_binary_name(FsPath::new("magpie.exe")));
++    }
++}
+diff --git a/crates/cccc-web/src/routes/mod.rs b/crates/cccc-web/src/routes/mod.rs
+--- a/crates/cccc-web/src/routes/mod.rs
++++ b/crates/cccc-web/src/routes/mod.rs
+@@ -3,6 +3,7 @@
+ mod actor_assets;
+ mod actor_profiles;
+ mod actors;
++mod antigravity_usage;
+ mod assistants;
+ mod backlog;
+ mod blob_download;
+@@ -108,6 +109,7 @@
+         .merge(session_nodes::routes())
+         .merge(group_copy::routes())
+         .merge(actors::routes())
++        .merge(antigravity_usage::routes())
+         .merge(assistants::routes())
+         .merge(voice_secretary::routes())
+         .merge(group_space::routes())
+diff --git a/web/src/components/AgentTab.tsx b/web/src/components/AgentTab.tsx
+--- a/web/src/components/AgentTab.tsx
++++ b/web/src/components/AgentTab.tsx
+@@ -42,6 +42,7 @@
+   useUIStore,
+ } from "../stores";
+ import { ActorAcpControls } from "./headless/ActorAcpControls";
++import { AntigravityUsageCard } from "./headless/AntigravityUsageCard";
+ import { LiveModelPicker } from "./headless/LiveModelPicker";
+ import { HeadlessRuntimePanel } from "./headless/HeadlessRuntimePanel";
+ import { WebModelRuntimePanel } from "./webModel/WebModelRuntimePanel";
+@@ -1065,6 +1066,18 @@
+           compact
+         />
+       )}
++
++      {canControl &&
++        isVisible &&
++        !isNativeSession &&
++        (actor.effective_runtime ?? actor.runtime) === "antigravity" && (
++          <AntigravityUsageCard
++            key={`agy-usage-${actor.id}`}
++            groupId={groupId}
++            actorId={actor.id}
++            visible={isVisible}
++          />
++        )}
+       {/* Terminal or Status Area */}
+       {/* contain: layout prevents terminal content changes from triggering parent layout recalculation */}
+       <div
+diff --git a/web/src/components/HoverTooltip.tsx b/web/src/components/HoverTooltip.tsx
+--- a/web/src/components/HoverTooltip.tsx
++++ b/web/src/components/HoverTooltip.tsx
+@@ -18,17 +18,40 @@
+   label: ReactNode;
+   /** Also show for keyboard focus, for controls whose name and state live only here. */
+   openOnFocus?: boolean;
++  /** Optional hover open delay in ms (default 150). */
++  openDelay?: number;
++  /** Optional pointer rest threshold in ms before opening (default 80). */
++  restMs?: number;
++  /** Optional extra classes for the floating tooltip container. */
++  contentClassName?: string;
++  /** Notifies callers when the tooltip opens or closes (e.g. lazy hover reads). */
++  onOpenChange?: (open: boolean) => void;
+   children: (
+     getReferenceProps: (userProps?: HTMLAttributes<HTMLElement>) => Record<string, unknown>,
+     setReference: (node: HTMLElement | null) => void,
+   ) => ReactNode;
+ }
+ 
+-export function HoverTooltip({ label, openOnFocus = false, children }: HoverTooltipProps) {
++export function HoverTooltip({
++  label,
++  openOnFocus = false,
++  openDelay = 150,
++  restMs = 80,
++  contentClassName = "",
++  onOpenChange,
++  children,
++}: HoverTooltipProps) {
+   const [isOpen, setIsOpen] = useState(false);
++  const handleOpenChange = useCallback(
++    (nextOpen: boolean) => {
++      setIsOpen(nextOpen);
++      onOpenChange?.(nextOpen);
++    },
++    [onOpenChange],
++  );
+   const { refs, floatingStyles, context } = useFloating({
+     open: isOpen,
+-    onOpenChange: setIsOpen,
++    onOpenChange: handleOpenChange,
+     placement: "top",
+     middleware: [offset(8), flip(), shift({ padding: 8 })],
+     whileElementsMounted: autoUpdate,
+@@ -36,7 +59,7 @@
+   });
+ 
+   const isPositioned = context.isPositioned;
+-  const hover = useHover(context, { delay: 150, restMs: 80 });
++  const hover = useHover(context, { delay: { open: openDelay, close: 0 }, restMs });
+   const focus = useFocus(context, { enabled: openOnFocus, visibleOnly: true });
+   const dismiss = useDismiss(context);
+   const role = useRole(context, { role: "tooltip" });
+@@ -54,9 +77,9 @@
+             ref={setFloating}
+             style={floatingStyles}
+             {...getFloatingProps()}
+-            className={`z-max max-w-[220px] rounded-md border border-[var(--glass-border-subtle)] bg-[var(--color-bg-primary)] px-2 py-1 text-xs text-[var(--color-text-primary)] shadow-xl transition-opacity duration-150 ${
++            className={`pointer-events-none z-max max-w-[220px] rounded-md border border-[var(--glass-border-subtle)] bg-[var(--color-bg-primary)] px-2 py-1 text-xs text-[var(--color-text-primary)] shadow-xl transition-opacity duration-150 ${
+               isPositioned ? "opacity-100" : "opacity-0"
+-            }`}
++            } ${contentClassName}`.trim()}
+           >
+             {label}
+           </div>
+diff --git a/web/src/components/headless/AntigravityUsageCard.test.tsx b/web/src/components/headless/AntigravityUsageCard.test.tsx
+new file mode 100644
+--- /dev/null
++++ b/web/src/components/headless/AntigravityUsageCard.test.tsx
+@@ -0,0 +1,161 @@
++// @vitest-environment happy-dom
++import { act } from "react";
++import { createRoot, type Root } from "react-dom/client";
++import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
++import { AntigravityUsageCard } from "./AntigravityUsageCard";
++import {
++  formatResetSummary,
++  pickQuotaGroupForModel,
++  resetAntigravityUsageCacheForTest,
++  type AntigravityUsageSnapshot,
++} from "./antigravityUsage";
++
++const mocks = vi.hoisted(() => ({
++  apiJson: vi.fn(),
++}));
++
++vi.mock("../../services/api/base", () => ({ apiJson: mocks.apiJson }));
++vi.mock("react-i18next", () => ({
++  useTranslation: () => ({ i18n: { language: "zh-CN" } }),
++}));
++
++Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
++
++let host: HTMLDivElement;
++let root: Root;
++
++const sampleSnapshot: AntigravityUsageSnapshot = {
++  source: "agy_cli",
++  fetched_at: "2026-12-26T22:40:00Z",
++  cached: false,
++  cache_ttl_seconds: 60,
++  groups: [
++    {
++      name: "Gemini Models",
++      description: "Models within this group: Gemini Neon, Gemini Helium",
++      buckets: [
++        {
++          id: "gemini-weekly",
++          name: "Weekly Limit Remaining",
++          window: "weekly",
++          remaining_fraction: 0.9412,
++          remaining_percent: 94,
++          reset_time: "2027-01-02T22:10:08Z",
++        },
++        {
++          id: "gemini-5h",
++          name: "Five Hour Limit Remaining",
++          window: "5h",
++          remaining_fraction: 0.7876,
++          remaining_percent: 79,
++          reset_time: "2026-12-26T23:10:08Z",
++        },
++      ],
++    },
++    {
++      name: "Claude and GPT models",
++      description: "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
++      buckets: [
++        {
++          id: "3p-weekly",
++          name: "Weekly Limit Remaining",
++          window: "weekly",
++          remaining_fraction: 1,
++          remaining_percent: 100,
++        },
++        {
++          id: "3p-5h",
++          name: "Five Hour Limit Remaining",
++          window: "5h",
++          remaining_fraction: 1,
++          remaining_percent: 100,
++        },
++      ],
++    },
++  ],
++};
++
++beforeEach(() => {
++  resetAntigravityUsageCacheForTest();
++  mocks.apiJson.mockReset();
++  host = document.createElement("div");
++  document.body.append(host);
++  root = createRoot(host);
++});
++
++afterEach(async () => {
++  await act(async () => root.unmount());
++  host.remove();
++  resetAntigravityUsageCacheForTest();
++});
++
++it("formats reset countdowns and picks quota groups by active model", () => {
++  const now = Date.parse("2026-12-26T22:38:00Z");
++  const fiveHour = formatResetSummary("2026-12-26T23:10:08Z", now, true);
++  expect(fiveHour.countdown).toContain("33分钟后刷新");
++  expect(fiveHour.shortCountdown).toBe("33m");
++  expect(fiveHour.localTime).toMatch(/^\d{2}:\d{2}$/);
++
++  const weekly = formatResetSummary("2027-01-02T22:10:08Z", now, true);
++  expect(weekly.countdown).toContain("6天23小时后刷新");
++  expect(weekly.shortCountdown).toBe("6d23h");
++
++  const full = formatResetSummary(null, now, true);
++  expect(full.countdown).toContain("满额");
++
++  expect(pickQuotaGroupForModel(sampleSnapshot.groups, "Gemini Neon (High)")?.name).toBe(
++    "Gemini Models",
++  );
++  expect(pickQuotaGroupForModel(sampleSnapshot.groups, "Claude Sonnet 5.5")?.name).toBe(
++    "Claude and GPT models",
++  );
++});
++
++it("renders official Antigravity groups, remaining percents, reset times, and supports manual refresh", async () => {
++  mocks.apiJson.mockResolvedValue({ ok: true, result: sampleSnapshot });
++
++  await act(async () => {
++    root.render(<AntigravityUsageCard groupId="g1" actorId="antigravity" visible />);
++  });
++
++  expect(mocks.apiJson).toHaveBeenCalledWith(
++    "/api/v1/groups/g1/actors/antigravity/antigravity/usage",
++  );
++  const card = host.querySelector("[data-agy-usage-card]")!;
++  expect(card.textContent).toContain("Antigravity 订阅额度");
++  expect(card.textContent).toContain("Gemini 系列");
++  expect(card.textContent).toContain("Claude / GPT");
++  expect(card.textContent).toContain("79%");
++  expect(card.textContent).toContain("94%");
++  expect(card.textContent).toContain("100%");
++
++  const refreshBtn = card.querySelector<HTMLButtonElement>("button")!;
++  await act(async () => {
++    refreshBtn.click();
++  });
++  expect(mocks.apiJson).toHaveBeenLastCalledWith(
++    "/api/v1/groups/g1/actors/antigravity/antigravity/usage?refresh=1",
++  );
++});
++
++it("displays explicit error and retries on click without crashing", async () => {
++  mocks.apiJson.mockResolvedValueOnce({
++    ok: false,
++    error: { code: "antigravity_cli_not_found", message: "未找到官方 agy CLI" },
++  });
++
++  await act(async () => {
++    root.render(<AntigravityUsageCard groupId="g1" actorId="antigravity" visible />);
++  });
++
++  expect(host.querySelector('[role="alert"]')?.textContent).toContain("未找到官方 agy CLI");
++
++  mocks.apiJson.mockResolvedValueOnce({ ok: true, result: sampleSnapshot });
++  const retryBtn = host.querySelector<HTMLButtonElement>(".lcd-agy-usage-retry")!;
++  await act(async () => {
++    retryBtn.click();
++  });
++
++  expect(host.querySelector('[role="alert"]')).toBeNull();
++  expect(host.textContent).toContain("79%");
++});
+diff --git a/web/src/components/headless/AntigravityUsageCard.tsx b/web/src/components/headless/AntigravityUsageCard.tsx
+new file mode 100644
+--- /dev/null
++++ b/web/src/components/headless/AntigravityUsageCard.tsx
+@@ -0,0 +1,156 @@
++import { RefreshCw } from "lucide-react";
++import { useTranslation } from "react-i18next";
++import { Button } from "../ui/button";
++import {
++  formatLocalResetClock,
++  formatQuotaGroupLabel,
++  formatQuotaWindowLabel,
++  formatResetSummary,
++  quotaTone,
++  sortQuotaBuckets,
++  useAntigravityUsage,
++} from "./antigravityUsage";
++
++interface Props {
++  groupId: string;
++  actorId: string;
++  visible: boolean;
++}
++
++export function AntigravityUsageCard({ groupId, actorId, visible }: Props) {
++  const { i18n } = useTranslation();
++  const zh = Boolean(i18n?.language?.startsWith("zh"));
++  const { data, error, loading, nowMs, refresh } = useAntigravityUsage({
++    groupId,
++    actorId,
++    enabled: visible,
++    autoFetch: visible,
++  });
++
++  const fetchedClock = (() => {
++    if (!data?.fetched_at) return "";
++    const parsed = Date.parse(data.fetched_at);
++    return Number.isFinite(parsed) ? formatLocalResetClock(parsed, nowMs) : "";
++  })();
++
++  const refreshTitle = zh
++    ? "刷新 Antigravity 官方订阅额度（调用本地 agy usage）"
++    : "Refresh official Antigravity quota via local agy CLI";
++
++  return (
++    <section
++      className="lcd-agy-usage shrink-0 border-b border-[var(--glass-border-subtle)] px-3 py-2"
++      aria-label={zh ? "Antigravity 订阅额度" : "Antigravity subscription quota"}
++      data-agy-usage-card
++    >
++      <div className="lcd-agy-usage-header">
++        <div className="lcd-agy-usage-title-wrap">
++          <span className="lcd-agy-usage-title">
++            {zh ? "Antigravity 订阅额度" : "Antigravity Quota"}
++          </span>
++          <span className="lcd-agy-usage-badge">
++            {zh ? "官方 agy CLI" : "Official agy CLI"}
++          </span>
++          {data?.stale ? (
++            <span className="lcd-agy-usage-stale">{zh ? "缓存" : "Cached"}</span>
++          ) : null}
++        </div>
++        <div className="lcd-agy-usage-actions">
++          {fetchedClock ? (
++            <span className="lcd-agy-usage-updated">
++              {zh ? `更新于 ${fetchedClock}` : `Updated ${fetchedClock}`}
++            </span>
++          ) : loading ? (
++            <span className="lcd-agy-usage-updated">
++              {zh ? "正在读取官方额度…" : "Loading quota…"}
++            </span>
++          ) : null}
++          <Button
++            type="button"
++            size="sm"
++            variant="secondary"
++            onClick={refresh}
++            disabled={loading}
++            title={refreshTitle}
++            aria-label={refreshTitle}
++          >
++            <RefreshCw size={13} className={loading ? "animate-spin" : ""} />
++          </Button>
++        </div>
++      </div>
++
++      {data && data.groups.length > 0 ? (
++        <div className="lcd-agy-usage-groups">
++          {data.groups.map((group) => {
++            const buckets = sortQuotaBuckets(group.buckets);
++            return (
++              <div
++                key={group.name}
++                className="lcd-agy-usage-group"
++                title={group.description || undefined}
++                data-agy-usage-group={group.name}
++              >
++                <div className="lcd-agy-usage-group-name">
++                  {formatQuotaGroupLabel(group.name, zh)}
++                </div>
++                <div className="lcd-agy-usage-buckets">
++                  {buckets.map((bucket) => {
++                    const pct = Math.max(0, Math.min(100, Math.round(bucket.remaining_percent)));
++                    const tone = quotaTone(pct);
++                    const reset = formatResetSummary(bucket.reset_time, nowMs, zh);
++                    return (
++                      <div key={bucket.id} className="lcd-agy-usage-bucket">
++                        <div className="lcd-agy-usage-bucket-row">
++                          <span className="lcd-agy-usage-window">
++                            {formatQuotaWindowLabel(bucket, zh)}
++                          </span>
++                          <span className="lcd-agy-usage-pct" data-tone={tone}>
++                            {pct}%
++                          </span>
++                        </div>
++                        <div
++                          className="lcd-agy-usage-bar"
++                          role="progressbar"
++                          aria-valuenow={pct}
++                          aria-valuemin={0}
++                          aria-valuemax={100}
++                          aria-label={`${formatQuotaGroupLabel(group.name, zh)} ${formatQuotaWindowLabel(bucket, zh)}`}
++                        >
++                          <span
++                            className="lcd-agy-usage-bar-fill"
++                            data-tone={tone}
++                            style={{ width: `${pct}%` }}
++                          />
++                        </div>
++                        <div className="lcd-agy-usage-reset">
++                          <span>{reset.countdown}</span>
++                          {reset.localTime ? (
++                            <span className="lcd-agy-usage-reset-clock">{reset.localTime}</span>
++                          ) : null}
++                        </div>
++                      </div>
++                    );
++                  })}
++                </div>
++              </div>
++            );
++          })}
++        </div>
++      ) : null}
++
++      {error ? (
++        <div role="alert" className="lcd-agy-usage-error">
++          <span>{error}</span>
++          <button
++            type="button"
++            onClick={refresh}
++            disabled={loading}
++            className="lcd-agy-usage-retry"
++          >
++            {zh ? "重试" : "Retry"}
++          </button>
++        </div>
++      ) : null}
++    </section>
++  );
++}
+diff --git a/web/src/components/headless/antigravityUsage.ts b/web/src/components/headless/antigravityUsage.ts
+new file mode 100644
+--- /dev/null
++++ b/web/src/components/headless/antigravityUsage.ts
+@@ -0,0 +1,294 @@
++import { useCallback, useEffect, useState } from "react";
++import { apiJson } from "../../services/api/base";
++
++export interface AntigravityQuotaBucket {
++  id: string;
++  name: string;
++  window: "5h" | "weekly" | string;
++  remaining_fraction: number;
++  remaining_percent: number;
++  reset_time?: string | null;
++  description?: string | null;
++}
++
++export interface AntigravityQuotaGroup {
++  name: string;
++  description?: string | null;
++  buckets: AntigravityQuotaBucket[];
++}
++
++export interface AntigravityUsageSnapshot {
++  source: "agy_cli";
++  fetched_at: string;
++  cached: boolean;
++  stale?: boolean;
++  cache_ttl_seconds: number;
++  description?: string | null;
++  groups: AntigravityQuotaGroup[];
++}
++
++interface CacheRecord {
++  data: AntigravityUsageSnapshot | null;
++  error: string;
++  fetchedAtMs: number;
++}
++
++const CLIENT_CACHE_TTL_MS = 60_000;
++const ERROR_RETRY_COOLDOWN_MS = 15_000;
++
++const cache = new Map<string, CacheRecord>();
++const inflight = new Map<string, Promise<void>>();
++const listeners = new Set<() => void>();
++
++function cacheKey(groupId: string, actorId: string): string {
++  return `${groupId}\0${actorId}`;
++}
++
++function usageUrl(groupId: string, actorId: string, refresh = false): string {
++  const base =
++    "/api/v1/groups/" +
++    encodeURIComponent(groupId) +
++    "/actors/" +
++    encodeURIComponent(actorId) +
++    "/antigravity/usage";
++  return refresh ? `${base}?refresh=1` : base;
++}
++
++function notify() {
++  listeners.forEach((listener) => listener());
++}
++
++export function resetAntigravityUsageCacheForTest() {
++  cache.clear();
++  inflight.clear();
++  notify();
++}
++
++export function formatQuotaGroupLabel(name: string, zh: boolean): string {
++  const normalized = name.trim().toLowerCase();
++  if (normalized === "gemini models") return zh ? "Gemini 系列" : "Gemini Models";
++  if (normalized === "claude and gpt models") return zh ? "Claude / GPT" : "Claude & GPT";
++  return name.trim() || (zh ? "订阅分组" : "Quota group");
++}
++
++export function formatQuotaWindowLabel(bucket: AntigravityQuotaBucket, zh: boolean): string {
++  const win = String(bucket.window || "").trim().toLowerCase();
++  if (win === "5h") return zh ? "5 小时" : "5h";
++  if (win === "weekly") return zh ? "每周" : "Weekly";
++  return bucket.name || win || (zh ? "额度" : "Limit");
++}
++
++export function sortQuotaBuckets(buckets: AntigravityQuotaBucket[]): AntigravityQuotaBucket[] {
++  const rank = (window: string) => {
++    const w = window.toLowerCase();
++    if (w === "5h") return 0;
++    if (w === "weekly") return 1;
++    return 2;
++  };
++  return [...buckets].sort((a, b) => rank(a.window) - rank(b.window));
++}
++
++export function quotaTone(percent: number): "ok" | "warn" | "low" {
++  if (percent <= 15) return "low";
++  if (percent <= 35) return "warn";
++  return "ok";
++}
++
++function pad2(value: number): string {
++  return String(value).padStart(2, "0");
++}
++
++export function formatLocalResetClock(resetMs: number, nowMs: number): string {
++  const target = new Date(resetMs);
++  const now = new Date(nowMs);
++  const hhmm = `${pad2(target.getHours())}:${pad2(target.getMinutes())}`;
++  const sameDay =
++    target.getFullYear() === now.getFullYear() &&
++    target.getMonth() === now.getMonth() &&
++    target.getDate() === now.getDate();
++  if (sameDay) return hhmm;
++  return `${pad2(target.getMonth() + 1)}-${pad2(target.getDate())} ${hhmm}`;
++}
++
++export function formatResetSummary(
++  resetTime: string | null | undefined,
++  nowMs: number,
++  zh: boolean,
++): { countdown: string; shortCountdown: string; localTime: string } {
++  const raw = String(resetTime || "").trim();
++  if (!raw) {
++    return {
++      countdown: zh ? "满额（未开始计时）" : "Full",
++      shortCountdown: "",
++      localTime: "",
++    };
++  }
++  const resetMs = Date.parse(raw);
++  if (!Number.isFinite(resetMs)) {
++    return { countdown: "", shortCountdown: "", localTime: "" };
++  }
++  const localTime = formatLocalResetClock(resetMs, nowMs);
++  const diffMs = resetMs - nowMs;
++  if (diffMs <= 0) {
++    return {
++      countdown: zh ? "即将刷新" : "Refreshing soon",
++      shortCountdown: zh ? "即将" : "soon",
++      localTime,
++    };
++  }
++  const totalMinutes = Math.max(1, Math.ceil(diffMs / 60_000));
++  const days = Math.floor(totalMinutes / (60 * 24));
++  const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
++  const minutes = totalMinutes % 60;
++
++  if (days > 0) {
++    return {
++      countdown:
++        hours > 0
++          ? zh
++            ? `${days}天${hours}小时后刷新`
++            : `Resets in ${days}d ${hours}h`
++          : zh
++            ? `${days}天后刷新`
++            : `Resets in ${days}d`,
++      shortCountdown: hours > 0 ? `${days}d${hours}h` : `${days}d`,
++      localTime,
++    };
++  }
++  if (hours > 0) {
++    return {
++      countdown:
++        minutes > 0
++          ? zh
++            ? `${hours}小时${minutes}分后刷新`
++            : `Resets in ${hours}h ${minutes}m`
++          : zh
++            ? `${hours}小时后刷新`
++            : `Resets in ${hours}h`,
++      shortCountdown: minutes > 0 ? `${hours}h${minutes}m` : `${hours}h`,
++      localTime,
++    };
++  }
++  return {
++    countdown: zh ? `${minutes}分钟后刷新` : `Resets in ${minutes}m`,
++    shortCountdown: `${minutes}m`,
++    localTime,
++  };
++}
++
++export function pickQuotaGroupForModel(
++  groups: AntigravityQuotaGroup[],
++  modelHint?: string,
++): AntigravityQuotaGroup | null {
++  if (!groups.length) return null;
++  const hint = String(modelHint || "").toLowerCase();
++  if (hint && /(claude|opus|sonnet|gpt|openai)/i.test(hint)) {
++    const matched = groups.find((g) => /(claude|gpt|3p)/i.test(g.name));
++    if (matched) return matched;
++  }
++  const gemini = groups.find((g) => /gemini/i.test(g.name));
++  return gemini ?? groups[0];
++}
++
++async function fetchAntigravityUsage(
++  groupId: string,
++  actorId: string,
++  forceRefresh: boolean,
++): Promise<void> {
++  const key = cacheKey(groupId, actorId);
++  const existing = inflight.get(key);
++  if (existing) return existing;
++
++  const task = (async () => {
++    try {
++      const response = await apiJson<AntigravityUsageSnapshot>(
++        usageUrl(groupId, actorId, forceRefresh),
++      );
++      if (response.ok) {
++        cache.set(key, {
++          data: response.result,
++          error: "",
++          fetchedAtMs: Date.now(),
++        });
++      } else {
++        const previous = cache.get(key);
++        cache.set(key, {
++          data: previous?.data ?? null,
++          error: response.error.message || "Failed to load Antigravity usage",
++          fetchedAtMs: Date.now(),
++        });
++      }
++    } catch (error) {
++      const previous = cache.get(key);
++      cache.set(key, {
++        data: previous?.data ?? null,
++        error: error instanceof Error ? error.message : "Failed to load Antigravity usage",
++        fetchedAtMs: Date.now(),
++      });
++    } finally {
++      inflight.delete(key);
++      notify();
++    }
++  })();
++
++  inflight.set(key, task);
++  notify();
++  return task;
++}
++
++export function useAntigravityUsage({
++  groupId,
++  actorId,
++  enabled,
++  autoFetch = true,
++}: {
++  groupId: string;
++  actorId: string;
++  enabled: boolean;
++  autoFetch?: boolean;
++}) {
++  const [, setRevision] = useState(0);
++  const [nowMs, setNowMs] = useState(() => Date.now());
++  const key = cacheKey(groupId, actorId);
++
++  useEffect(() => {
++    if (!enabled) return;
++    const onUpdate = () => setRevision((value) => value + 1);
++    listeners.add(onUpdate);
++    return () => {
++      listeners.delete(onUpdate);
++    };
++  }, [enabled]);
++
++  useEffect(() => {
++    if (!enabled || !autoFetch) return;
++    const existing = cache.get(key);
++    const now = Date.now();
++    const ttl = existing?.data ? CLIENT_CACHE_TTL_MS : ERROR_RETRY_COOLDOWN_MS;
++    if (existing && now - existing.fetchedAtMs < ttl) return;
++    void fetchAntigravityUsage(groupId, actorId, false);
++  }, [actorId, autoFetch, enabled, groupId, key]);
++
++  // Keep relative reset countdowns accurate while visible.
++  useEffect(() => {
++    if (!enabled || !autoFetch) return;
++    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
++    return () => window.clearInterval(timer);
++  }, [autoFetch, enabled]);
++
++  const refresh = useCallback(() => {
++    if (!enabled) return;
++    void fetchAntigravityUsage(groupId, actorId, true);
++  }, [actorId, enabled, groupId]);
++
++  const record = enabled ? cache.get(key) : undefined;
++  const loading = Boolean(enabled && inflight.has(key));
++
++  return {
++    data: record?.data ?? null,
++    error: record?.error ?? "",
++    loading,
++    nowMs,
++    refresh,
++  };
++}
+diff --git a/web/src/pages/chat/RuntimeDock.modelTooltip.test.tsx b/web/src/pages/chat/RuntimeDock.modelTooltip.test.tsx
+new file mode 100644
+--- /dev/null
++++ b/web/src/pages/chat/RuntimeDock.modelTooltip.test.tsx
+@@ -0,0 +1,301 @@
++// @vitest-environment happy-dom
++import { act } from "react";
++import { createRoot, type Root } from "react-dom/client";
++import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
++import type { Actor } from "../../types";
++import { RuntimeDock } from "./RuntimeDock";
++import {
++  extractConfiguredActorModel,
++  resetRuntimeDockActorModelCacheForTest,
++} from "./useRuntimeDockActorModel";
++import { resetAntigravityUsageCacheForTest } from "../../components/headless/antigravityUsage";
++
++const mocks = vi.hoisted(() => ({
++  apiJson: vi.fn(),
++  open: vi.fn(),
++}));
++
++vi.mock("../../services/api/base", () => ({ apiJson: mocks.apiJson }));
++vi.mock("../../stores", () => ({
++  useGroupStore: (select: (state: object) => unknown) => select({}),
++}));
++vi.mock("../../hooks/useActorDisplayState", () => ({
++  useActorDisplayState: ({ actor }: { actor: Actor }) => ({
++    isRunning: Boolean(actor.running),
++    workingState: actor.effective_working_state || "idle",
++  }),
++}));
++vi.mock("../../components/ActorAvatar", () => ({ ActorAvatar: () => <span>avatar</span> }));
++vi.mock("./RuntimeDockTicker", () => ({ RuntimeDockTicker: () => null }));
++vi.mock("react-i18next", () => ({
++  useTranslation: () => ({
++    i18n: { language: "zh-CN" },
++    t: (key: string, options?: Record<string, unknown>) => String(options?.defaultValue || key),
++  }),
++}));
++
++Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
++
++let host: HTMLDivElement;
++let root: Root;
++
++beforeEach(() => {
++  resetRuntimeDockActorModelCacheForTest();
++  resetAntigravityUsageCacheForTest();
++  mocks.apiJson.mockReset();
++  mocks.open.mockReset();
++  host = document.createElement("div");
++  document.body.append(host);
++  root = createRoot(host);
++});
++
++afterEach(async () => {
++  await act(async () => root.unmount());
++  host.remove();
++  resetRuntimeDockActorModelCacheForTest();
++  resetAntigravityUsageCacheForTest();
++});
++
++it("extracts configured models from model_label, command flags, and env", () => {
++  expect(extractConfiguredActorModel({ id: "a", model_label: "Claude Sonnet" })).toBe(
++    "Claude Sonnet",
++  );
++  expect(
++    extractConfiguredActorModel({
++      id: "b",
++      command: ["pi", "--provider", "magpie", "--model", "qwenwork/glm-5.3-flash"],
++    }),
++  ).toBe("qwenwork/glm-5.3-flash");
++  expect(
++    extractConfiguredActorModel({
++      id: "c",
++      command: ["codex", "-c", 'model="gpt-5.4"'],
++    }),
++  ).toBe("gpt-5.4");
++  expect(
++    extractConfiguredActorModel({
++      id: "d",
++      command: ["cli", "--model=deepseek-reasoner"],
++    }),
++  ).toBe("deepseek-reasoner");
++  expect(
++    extractConfiguredActorModel({
++      id: "e",
++      env: { DEEPSEEK_MODEL: "deepseek-chat" },
++    }),
++  ).toBe("deepseek-chat");
++});
++
++it("loads live model on focus/hover and reacts immediately to cccc-model-update", async () => {
++  mocks.apiJson.mockImplementation(async (url: string, init?: RequestInit) => {
++    expect(url).toBe("/api/v1/groups/g1/actors/reviewer/headless/control");
++    if (!init) {
++      return {
++        ok: true,
++        result: {
++          state: { running: true, runtime: "pi", generation: "gen-1", model_control: true },
++        },
++      };
++    }
++    return {
++      ok: true,
++      result: {
++        source: "Magpie",
++        mode: "native",
++        current: "qwenwork/glm-5.3-flash",
++        models: [
++          { id: "qwenwork/glm-5.3-flash", name: "GLM-5.3-Flash" },
++          { id: "hollowapi/gpt-6.2-sol", name: "GPT-6.2 Sol" },
++        ],
++      },
++    };
++  });
++
++  const reviewer: Actor = {
++    id: "reviewer",
++    title: "审计 · Pi / GLM-5.3-Flash",
++    runtime: "pi",
++    runner: "headless",
++    running: true,
++    effective_working_state: "idle",
++    command: ["pi", "--provider", "magpie", "--model", "qwenwork/glm-5.3-flash"],
++  };
++
++  await act(async () => {
++    root.render(
++      <RuntimeDock
++        groupId="g1"
++        runtimeActors={[reviewer]}
++        liveWorkCards={[]}
++        isDark={false}
++        isSmallScreen={false}
++        actorStatusProvisional={false}
++        onOpenRuntimeActor={mocks.open}
++      />,
++    );
++  });
++
++  // Lazy: no RPC before hover/focus.
++  expect(mocks.apiJson).not.toHaveBeenCalled();
++
++  const button = host.querySelector<HTMLButtonElement>(".lcd-member-cell button")!;
++  await act(async () => {
++    button.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
++    button.dispatchEvent(new FocusEvent("focus", { bubbles: true }));
++  });
++  await act(async () => {
++    await new Promise((resolve) => setTimeout(resolve, 90));
++  });
++
++  const tooltip = document.querySelector("[data-lcd-member-tooltip]");
++  expect(tooltip).not.toBeNull();
++  expect(tooltip?.textContent).toContain("qwenwork/glm-5.3-flash");
++  expect(tooltip?.textContent).toContain("Magpie");
++
++  const callsBeforeUpdate = mocks.apiJson.mock.calls.length;
++  await act(async () => {
++    window.dispatchEvent(
++      new CustomEvent("cccc-model-update", {
++        detail: {
++          url: "/api/v1/groups/g1/actors/reviewer/headless/control",
++          generation: "gen-1",
++          source: "Magpie",
++          mode: "native",
++          current: "hollowapi/gpt-6.2-sol",
++          models: [{ id: "hollowapi/gpt-6.2-sol", name: "GPT-6.2 Sol" }],
++        },
++      }),
++    );
++  });
++
++  expect(document.querySelector("[data-lcd-member-tooltip]")?.textContent).toContain(
++    "hollowapi/gpt-6.2-sol",
++  );
++  expect(mocks.apiJson.mock.calls.length).toBe(callsBeforeUpdate);
++});
++
++it("displays friendly model name and quota for Antigravity and falls back cleanly when unsupported", async () => {
++  mocks.apiJson.mockImplementation(async (url: string, init?: RequestInit) => {
++    if (url.endsWith("/antigravity/usage")) {
++      return {
++        ok: true,
++        result: {
++          source: "agy_cli",
++          fetched_at: "2026-12-26T22:40:00Z",
++          cached: true,
++          cache_ttl_seconds: 60,
++          groups: [
++            {
++              name: "Gemini Models",
++              buckets: [
++                {
++                  id: "gemini-5h",
++                  name: "Five Hour Limit Remaining",
++                  window: "5h",
++                  remaining_fraction: 0.79,
++                  remaining_percent: 79,
++                  reset_time: "2026-12-26T23:10:08Z",
++                },
++                {
++                  id: "gemini-weekly",
++                  name: "Weekly Limit Remaining",
++                  window: "weekly",
++                  remaining_fraction: 0.94,
++                  remaining_percent: 94,
++                  reset_time: "2027-01-02T22:10:08Z",
++                },
++              ],
++            },
++          ],
++        },
++      };
++    }
++    if (url.includes("/antigravity/")) {
++      if (!init) {
++        return {
++          ok: true,
++          result: {
++            state: {
++              running: true,
++              runtime: "antigravity",
++              generation: "gen-a",
++              model_control: true,
++            },
++          },
++        };
++      }
++      return {
++        ok: true,
++        result: {
++          source: "Antigravity",
++          current: "gemini-4-neon-high",
++          models: [{ id: "gemini-4-neon-high", name: "Gemini Neon (High)" }],
++        },
++      };
++    }
++    return {
++      ok: true,
++      result: {
++        state: { running: true, runtime: "deepseek", generation: "gen-d", model_control: false },
++      },
++    };
++  });
++
++  const actors: Actor[] = [
++    {
++      id: "antigravity",
++      title: "反重力 · Antigravity",
++      runtime: "antigravity",
++      runner: "headless",
++      running: true,
++      effective_working_state: "idle",
++      command: [],
++    },
++    {
++      id: "dsh",
++      title: "DSH",
++      runtime: "deepseek",
++      runner: "headless",
++      running: true,
++      effective_working_state: "idle",
++      command: ["dsh", "--profile", "acp"],
++    },
++  ];
++
++  await act(async () => {
++    root.render(
++      <RuntimeDock
++        groupId="g1"
++        runtimeActors={actors}
++        liveWorkCards={[]}
++        isDark={false}
++        isSmallScreen={false}
++        actorStatusProvisional={false}
++        onOpenRuntimeActor={mocks.open}
++      />,
++    );
++  });
++
++  const buttons = host.querySelectorAll<HTMLButtonElement>(".lcd-member-cell button");
++  await act(async () => {
++    buttons[0].dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
++  });
++  await act(async () => {
++    await new Promise((resolve) => setTimeout(resolve, 90));
++  });
++  const agyTooltip = document.querySelector("[data-lcd-member-tooltip]")?.textContent || "";
++  expect(agyTooltip).toContain("Gemini Neon (High)");
++  expect(agyTooltip).toContain("5h 79%");
++  expect(agyTooltip).toContain("周 94%");
++
++  await act(async () => {
++    buttons[0].dispatchEvent(new MouseEvent("mouseleave", { bubbles: true }));
++    buttons[1].dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
++  });
++  await act(async () => {
++    await new Promise((resolve) => setTimeout(resolve, 90));
++  });
++  const dshTooltip = document.querySelector("[data-lcd-member-tooltip]")?.textContent || "";
++  expect(dshTooltip).toContain("DeepSeek · 默认");
++  expect(dshTooltip).not.toContain("Error");
++});
+diff --git a/web/src/pages/chat/RuntimeDock.row.test.tsx b/web/src/pages/chat/RuntimeDock.row.test.tsx
+--- a/web/src/pages/chat/RuntimeDock.row.test.tsx
++++ b/web/src/pages/chat/RuntimeDock.row.test.tsx
+@@ -25,6 +25,9 @@
+ }));
+ vi.mock("../../components/ActorAvatar", () => ({ ActorAvatar: () => <span>avatar</span> }));
+ vi.mock("./RuntimeDockTicker", () => ({ RuntimeDockTicker: () => <span data-ticker /> }));
++vi.mock("../../services/api/base", () => ({
++  apiJson: vi.fn(async () => ({ ok: true, result: { state: null } })),
++}));
+ vi.mock("react-i18next", () => ({
+   useTranslation: () => ({
+     t: (key: string, options?: Record<string, unknown>) =>
+diff --git a/web/src/pages/chat/RuntimeDock.tsx b/web/src/pages/chat/RuntimeDock.tsx
+--- a/web/src/pages/chat/RuntimeDock.tsx
++++ b/web/src/pages/chat/RuntimeDock.tsx
+@@ -37,6 +37,14 @@
+ import { VoiceCallTargetBadge } from "../../features/codexVoice/voiceCallMark";
+ import { buildRuntimeDockTickerEntries } from "./runtimeDockTickerEntries";
+ import { buildRuntimeDockItems, type RuntimeDockItem } from "./runtimeDockItems";
++import { useRuntimeDockActorModel } from "./useRuntimeDockActorModel";
++import {
++  formatResetSummary,
++  pickQuotaGroupForModel,
++  quotaTone,
++  sortQuotaBuckets,
++  useAntigravityUsage,
++} from "../../components/headless/antigravityUsage";
+ import { getRuntimeRingTone, type RuntimeRingTone } from "../../utils/runtimeRingTone";
+ import { manualStartHintShown } from "../../utils/manualStartHint";
+ import { useStartupInputWaiting } from "../../hooks/useStartupInputWaiting";
+@@ -222,13 +230,31 @@
+   onToneChange?: (actorId: string, tone: RuntimeRingTone | null) => void;
+   onHiddenAttention?: (actorId: string) => void;
+ }) {
+-  const { t } = useTranslation(["chat", "actors", "common"]);
++  const { t, i18n } = useTranslation(["chat", "actors", "common"]);
++  const zh = Boolean(i18n?.language?.startsWith("zh"));
+   const chipStatusId = useId();
++  const [tooltipOpen, setTooltipOpen] = useState(false);
+   const { lcdMotion: motionPreference } = useUiStylePrefs();
+   const { isRunning, workingState } = useActorDisplayState({
+     groupId,
+     actor: item.actor,
+     actorStatusProvisional,
++  });
++  const modelInfo = useRuntimeDockActorModel({
++    groupId,
++    actor: item.actor,
++    isRunning,
++    active: tooltipOpen,
++  });
++  const isAntigravity =
++    String(item.actor.effective_runtime || item.actor.runtime || "")
++      .trim()
++      .toLowerCase() === "antigravity";
++  const agyUsage = useAntigravityUsage({
++    groupId,
++    actorId: item.actorId,
++    enabled: isAntigravity && !item.actor.external_session_id,
++    autoFetch: isAntigravity && !item.actor.external_session_id && tooltipOpen,
+   });
+   const groupState = useGroupStore((state) =>
+     state.groupDoc?.group_id === groupId ? state.groupDoc.state : undefined,
+@@ -353,9 +379,112 @@
+   const details = [statusLabel, inVoiceCallLabel, queuedLabel, mailLabel, observationError]
+     .filter(Boolean)
+     .join(" · ");
++  const extraMeta = [inVoiceCallLabel, queuedLabel, mailLabel].filter(Boolean);
+   const label = listedName ?? item.actorLabel;
+-  const tooltip = [label, details].join(" · ");
+-  const description = [label, item.runtime, details].filter(Boolean).join(" · ");
++  const modelText = modelInfo.model
++    ? modelInfo.model
++    : modelInfo.loading
++      ? zh
++        ? "读取中…"
++        : "Loading…"
++      : modelInfo.runtimeName
++        ? zh
++          ? `${modelInfo.runtimeName} · 默认`
++          : `${modelInfo.runtimeName} · Default`
++        : zh
++          ? "默认模型"
++          : "Default";
++  const modelMuted = !modelInfo.model;
++  const modelSourceBadge = modelInfo.isLive
++    ? modelInfo.source
++    : modelInfo.isConfigured && !isRunning
++      ? zh
++        ? "启动配置"
++        : "Config"
++      : "";
++  const agyQuotaGroup = isAntigravity
++    ? pickQuotaGroupForModel(agyUsage.data?.groups ?? [], modelInfo.model)
++    : null;
++  const agyQuotaBuckets = agyQuotaGroup ? sortQuotaBuckets(agyQuotaGroup.buckets) : [];
++  const tooltip = (
++    <div className="lcd-member-tooltip-card" data-lcd-member-tooltip>
++      <div className="lcd-member-tooltip-head">
++        <span className="lcd-member-tooltip-name">{label}</span>
++        <span className="lcd-member-tooltip-status" data-tone={ringTone}>
++          {statusLabel}
++        </span>
++      </div>
++      <div className="lcd-member-tooltip-model">
++        <span className="lcd-member-tooltip-model-label">{zh ? "模型" : "Model"}</span>
++        <span
++          className="lcd-member-tooltip-model-value"
++          data-muted={modelMuted || undefined}
++          data-live={modelInfo.isLive || undefined}
++        >
++          {modelText}
++        </span>
++        {modelSourceBadge ? (
++          <span className="lcd-member-tooltip-model-source">{modelSourceBadge}</span>
++        ) : null}
++      </div>
++      {isAntigravity && !item.actor.external_session_id ? (
++        <div className="lcd-member-tooltip-quota" data-lcd-member-quota>
++          <span className="lcd-member-tooltip-model-label">{zh ? "额度" : "Quota"}</span>
++          {agyQuotaBuckets.length > 0 ? (
++            <span className="lcd-member-tooltip-quota-items">
++              {agyQuotaBuckets.slice(0, 2).map((bucket) => {
++                const pct = Math.max(0, Math.min(100, Math.round(bucket.remaining_percent)));
++                const reset = formatResetSummary(bucket.reset_time, agyUsage.nowMs, zh);
++                const winLabel =
++                  bucket.window === "5h"
++                    ? "5h"
++                    : bucket.window === "weekly"
++                      ? zh
++                        ? "周"
++                        : "7d"
++                      : bucket.window;
++                return (
++                  <span
++                    key={bucket.id}
++                    className="lcd-member-tooltip-quota-pill"
++                    data-tone={quotaTone(pct)}
++                  >
++                    <span>
++                      {winLabel} {pct}%
++                    </span>
++                    {reset.shortCountdown ? (
++                      <span className="lcd-member-tooltip-quota-reset">
++                        ({reset.shortCountdown})
++                      </span>
++                    ) : null}
++                  </span>
++                );
++              })}
++            </span>
++          ) : agyUsage.loading ? (
++            <span className="lcd-member-tooltip-quota-muted">
++              {zh ? "读取中…" : "Loading…"}
++            </span>
++          ) : (
++            <span className="lcd-member-tooltip-quota-muted">
++              {zh ? "点开面板查看" : "Open tab for quota"}
++            </span>
++          )}
++        </div>
++      ) : null}
++      {extraMeta.length > 0 || observationError ? (
++        <div className="lcd-member-tooltip-meta">
++          {extraMeta.map((entry) => (
++            <span key={entry}>{entry}</span>
++          ))}
++          {observationError ? (
++            <span className="lcd-member-tooltip-error">{observationError}</span>
++          ) : null}
++        </div>
++      ) : null}
++    </div>
++  );
++  const description = [label, item.runtime, modelInfo.model, details].filter(Boolean).join(" · ");
+   return (
+     <div
+       className="lcd-member-cell"
+@@ -364,7 +493,14 @@
+       inert={hidden || undefined}
+       aria-hidden={hidden || undefined}
+     >
+-      <HoverTooltip label={tooltip} openOnFocus>
++      <HoverTooltip
++        label={tooltip}
++        openOnFocus
++        openDelay={70}
++        restMs={0}
++        contentClassName="lcd-member-tooltip"
++        onOpenChange={setTooltipOpen}
++      >
+         {(getReferenceProps, setReference) => (
+           <button
+             ref={setReference}
+diff --git a/web/src/pages/chat/useRuntimeDockActorModel.ts b/web/src/pages/chat/useRuntimeDockActorModel.ts
+new file mode 100644
+--- /dev/null
++++ b/web/src/pages/chat/useRuntimeDockActorModel.ts
+@@ -0,0 +1,393 @@
++import { useEffect, useMemo, useState } from "react";
++import { apiJson } from "../../services/api/base";
++import type { Actor } from "../../types";
++
++export interface LiveModelCatalogPayload {
++  source?: string | null;
++  mode?: "gateway" | "native";
++  default?: string;
++  current?: string;
++  models?: Array<{ id: string; name?: string }>;
++}
++
++interface SessionControlState {
++  state: {
++    generation?: string;
++    runtime?: string;
++    running?: boolean;
++    model_control?: boolean;
++  } | null;
++}
++
++interface CachedModelEntry {
++  modelId: string;
++  modelLabel: string;
++  source: string;
++  isAgentDefault: boolean;
++  unsupported: boolean;
++  fetchedAt: number;
++}
++
++const LIVE_CACHE_TTL_MS = 12_000;
++const UNSUPPORTED_CACHE_TTL_MS = 25_000;
++
++const cache = new Map<string, CachedModelEntry>();
++const inflight = new Map<string, Promise<void>>();
++const listeners = new Set<() => void>();
++let windowListenerBound = false;
++
++function cacheKey(groupId: string, actorId: string): string {
++  return `${groupId}\0${actorId}`;
++}
++
++function controlUrl(groupId: string, actorId: string): string {
++  return (
++    "/api/v1/groups/" +
++    encodeURIComponent(groupId) +
++    "/actors/" +
++    encodeURIComponent(actorId) +
++    "/headless/control"
++  );
++}
++
++function parseControlUrlKey(url: string): string | null {
++  const match = /^\/api\/v1\/groups\/([^/]+)\/actors\/([^/]+)\/headless\/control$/.exec(url);
++  if (!match) return null;
++  try {
++    return cacheKey(decodeURIComponent(match[1]), decodeURIComponent(match[2]));
++  } catch {
++    return null;
++  }
++}
++
++function stripWrappingQuotes(value: string): string {
++  const trimmed = value.trim();
++  if (
++    trimmed.length >= 2 &&
++    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
++      (trimmed.startsWith("'") && trimmed.endsWith("'")))
++  ) {
++    return trimmed.slice(1, -1).trim();
++  }
++  return trimmed;
++}
++
++export function extractConfiguredActorModel(actor: Actor): string {
++  const directLabel = String(actor.model_label || "").trim();
++  if (directLabel) return directLabel;
++
++  const command = Array.isArray(actor.command) ? actor.command : [];
++  for (let i = 0; i < command.length; i += 1) {
++    const arg = String(command[i] || "").trim();
++    if (!arg) continue;
++    if ((arg === "--model" || arg === "-m") && i + 1 < command.length) {
++      const next = stripWrappingQuotes(String(command[i + 1] || ""));
++      if (next && !next.startsWith("-")) return next;
++    }
++    if (arg.startsWith("--model=")) {
++      const value = stripWrappingQuotes(arg.slice("--model=".length));
++      if (value) return value;
++    }
++    if (arg.startsWith("-m=")) {
++      const value = stripWrappingQuotes(arg.slice("-m=".length));
++      if (value) return value;
++    }
++    if ((arg === "-c" || arg === "--config") && i + 1 < command.length) {
++      const pair = String(command[i + 1] || "").trim();
++      const match = /^model\s*=\s*(.+)$/.exec(pair);
++      if (match) {
++        const value = stripWrappingQuotes(match[1]);
++        if (value) return value;
++      }
++    }
++  }
++
++  const env = actor.env;
++  if (env && typeof env === "object") {
++    const preferredKeys = [
++      "OPENAI_MODEL",
++      "ANTHROPIC_MODEL",
++      "DEEPSEEK_MODEL",
++      "CODEX_MODEL",
++      "GEMINI_MODEL",
++      "MODEL",
++    ];
++    for (const key of preferredKeys) {
++      const value = String(env[key] || "").trim();
++      if (value) return value;
++    }
++    for (const [key, rawValue] of Object.entries(env)) {
++      if (key.endsWith("_MODEL")) {
++        const value = String(rawValue || "").trim();
++        if (value) return value;
++      }
++    }
++  }
++
++  return "";
++}
++
++const RUNTIME_DISPLAY_NAMES: Record<string, string> = {
++  antigravity: "Antigravity",
++  claude: "Claude",
++  codex: "Codex",
++  copilot: "Copilot",
++  cursor: "Cursor",
++  custom: "Custom",
++  deepseek: "DeepSeek",
++  droid: "Droid",
++  gemini: "Gemini",
++  grok: "Grok",
++  kilo: "Kilo",
++  kimi: "Kimi",
++  neovate: "Neovate",
++  omp: "OMP",
++  opencode: "OpenCode",
++  pi: "Pi",
++  qwen: "Qwen",
++};
++
++export function formatRuntimeDisplayName(runtime: string): string {
++  const normalized = String(runtime || "").trim().toLowerCase();
++  if (!normalized) return "";
++  return (
++    RUNTIME_DISPLAY_NAMES[normalized] ||
++    normalized.charAt(0).toUpperCase() + normalized.slice(1)
++  );
++}
++
++export function resolveCatalogModelLabel(
++  payload: LiveModelCatalogPayload,
++  runtime?: string,
++): { modelId: string; modelLabel: string; source: string; isAgentDefault: boolean } {
++  const current = String(payload.current || "").trim();
++  const defaultToken = String(payload.default || "").trim();
++  const source = String(payload.source || "").trim();
++  if (!current || (defaultToken && current === defaultToken) || current === "@agent-default") {
++    return {
++      modelId: "",
++      modelLabel: "",
++      source,
++      isAgentDefault: Boolean(current && (current === defaultToken || current === "@agent-default")),
++    };
++  }
++  const models = Array.isArray(payload.models) ? payload.models : [];
++  const matched = models.find((entry) => entry.id === current);
++  const useId = source === "Magpie" || runtime === "pi";
++  const modelLabel = useId
++    ? current
++    : String(matched?.name || current).trim() || current;
++  return {
++    modelId: current,
++    modelLabel,
++    source,
++    isAgentDefault: false,
++  };
++}
++
++function notifyListeners() {
++  listeners.forEach((listener) => listener());
++}
++
++function handleModelUpdateEvent(event: Event) {
++  const detail = (
++    event as CustomEvent<LiveModelCatalogPayload & { url?: string }>
++  ).detail;
++  if (!detail || typeof detail.url !== "string") return;
++  const key = parseControlUrlKey(detail.url);
++  if (!key) return;
++  const resolved = resolveCatalogModelLabel(detail);
++  cache.set(key, {
++    modelId: resolved.modelId,
++    modelLabel: resolved.modelLabel,
++    source: resolved.source,
++    isAgentDefault: resolved.isAgentDefault,
++    unsupported: !resolved.modelLabel && !resolved.isAgentDefault && !resolved.source,
++    fetchedAt: Date.now(),
++  });
++  notifyListeners();
++}
++
++function ensureWindowListener() {
++  if (windowListenerBound || typeof window === "undefined") return;
++  window.addEventListener("cccc-model-update", handleModelUpdateEvent);
++  windowListenerBound = true;
++}
++
++function releaseWindowListenerIfUnused() {
++  if (!windowListenerBound || listeners.size > 0 || typeof window === "undefined") return;
++  window.removeEventListener("cccc-model-update", handleModelUpdateEvent);
++  windowListenerBound = false;
++}
++
++async function fetchLiveModel(groupId: string, actor: Actor): Promise<void> {
++  const key = cacheKey(groupId, actor.id);
++  const existing = inflight.get(key);
++  if (existing) return existing;
++
++  const task = (async () => {
++    const url = controlUrl(groupId, actor.id);
++    try {
++      const status = await apiJson<SessionControlState>(url);
++      if (!status.ok) {
++        cache.set(key, {
++          modelId: "",
++          modelLabel: "",
++          source: "",
++          isAgentDefault: false,
++          unsupported: true,
++          fetchedAt: Date.now(),
++        });
++        return;
++      }
++      const active = status.result.state;
++      const runtime = String(active?.runtime || actor.runtime || "").trim();
++      const canProbeLegacy =
++        active?.model_control === undefined &&
++        (runtime === "pi" || runtime === "antigravity");
++      if (
++        !active?.running ||
++        !active.generation ||
++        active.model_control === false ||
++        (!active.model_control && !canProbeLegacy)
++      ) {
++        cache.set(key, {
++          modelId: "",
++          modelLabel: "",
++          source: "",
++          isAgentDefault: false,
++          unsupported: true,
++          fetchedAt: Date.now(),
++        });
++        return;
++      }
++
++      const result = await apiJson<LiveModelCatalogPayload>(url, {
++        method: "POST",
++        body: JSON.stringify({ generation: active.generation, action: "list_models" }),
++      });
++      if (!result.ok) {
++        cache.set(key, {
++          modelId: "",
++          modelLabel: "",
++          source: "",
++          isAgentDefault: false,
++          unsupported: true,
++          fetchedAt: Date.now(),
++        });
++        return;
++      }
++      const resolved = resolveCatalogModelLabel(result.result, runtime);
++      cache.set(key, {
++        modelId: resolved.modelId,
++        modelLabel: resolved.modelLabel,
++        source: resolved.source,
++        isAgentDefault: resolved.isAgentDefault,
++        unsupported: !resolved.modelLabel && !resolved.isAgentDefault,
++        fetchedAt: Date.now(),
++      });
++    } catch {
++      cache.set(key, {
++        modelId: "",
++        modelLabel: "",
++        source: "",
++        isAgentDefault: false,
++        unsupported: true,
++        fetchedAt: Date.now(),
++      });
++    } finally {
++      inflight.delete(key);
++      notifyListeners();
++    }
++  })();
++
++  inflight.set(key, task);
++  notifyListeners();
++  return task;
++}
++
++export function resetRuntimeDockActorModelCacheForTest() {
++  cache.clear();
++  inflight.clear();
++  notifyListeners();
++}
++
++export interface RuntimeDockActorModelState {
++  model: string;
++  source: string;
++  isLive: boolean;
++  isConfigured: boolean;
++  loading: boolean;
++  runtimeName: string;
++}
++
++export function useRuntimeDockActorModel({
++  groupId,
++  actor,
++  isRunning,
++  active,
++}: {
++  groupId: string;
++  actor: Actor;
++  isRunning: boolean;
++  active: boolean;
++}): RuntimeDockActorModelState {
++  const [, setRevision] = useState(0);
++  const key = cacheKey(groupId, actor.id);
++  const configuredModel = useMemo(() => extractConfiguredActorModel(actor), [actor]);
++  const runtimeName = useMemo(
++    () => formatRuntimeDisplayName(String(actor.effective_runtime || actor.runtime || "")),
++    [actor.effective_runtime, actor.runtime],
++  );
++
++  useEffect(() => {
++    const onUpdate = () => setRevision((value) => value + 1);
++    listeners.add(onUpdate);
++    ensureWindowListener();
++    return () => {
++      listeners.delete(onUpdate);
++      releaseWindowListenerIfUnused();
++    };
++  }, []);
++
++  useEffect(() => {
++    if (!active || !isRunning || actor.external_session_id) return;
++    const entry = cache.get(key);
++    const now = Date.now();
++    const ttl = entry?.unsupported ? UNSUPPORTED_CACHE_TTL_MS : LIVE_CACHE_TTL_MS;
++    if (entry && now - entry.fetchedAt < ttl) return;
++    void fetchLiveModel(groupId, actor);
++  }, [active, actor, groupId, isRunning, key]);
++
++  const entry = isRunning && !actor.external_session_id ? cache.get(key) : undefined;
++  const loading = Boolean(active && isRunning && !actor.external_session_id && inflight.has(key));
++
++  if (entry?.modelLabel) {
++    return {
++      model: entry.modelLabel,
++      source: entry.source,
++      isLive: true,
++      isConfigured: false,
++      loading,
++      runtimeName,
++    };
++  }
++  if (configuredModel) {
++    return {
++      model: configuredModel,
++      source: entry?.isAgentDefault ? entry.source : "",
++      isLive: Boolean(entry?.isAgentDefault && isRunning),
++      isConfigured: true,
++      loading,
++      runtimeName,
++    };
++  }
++  return {
++    model: "",
++    source: entry?.source || "",
++    isLive: false,
++    isConfigured: false,
++    loading,
++    runtimeName,
++  };
++}
+diff --git a/web/src/styles/lcd.css b/web/src/styles/lcd.css
+--- a/web/src/styles/lcd.css
++++ b/web/src/styles/lcd.css
+@@ -2021,6 +2021,373 @@
+   animation: none;
+ }
+ 
++:root[data-ui-style="lcd"] .lcd-member-tooltip {
++  min-width: 12rem;
++  max-width: min(21rem, calc(100vw - 16px));
++  padding: 0.5rem 0.625rem;
++  border: 1px solid var(--lcd-edge);
++  border-radius: 0;
++  background: var(--lcd-raised);
++  color: var(--lcd-ink);
++  box-shadow: var(--lcd-shadow-sm);
++  backdrop-filter: none;
++}
++
++.lcd-member-tooltip-card {
++  display: flex;
++  flex-direction: column;
++  gap: 0.375rem;
++}
++
++.lcd-member-tooltip-head {
++  display: flex;
++  align-items: baseline;
++  justify-content: space-between;
++  gap: 0.75rem;
++}
++
++.lcd-member-tooltip-name {
++  min-width: 0;
++  font-size: 0.75rem;
++  font-weight: 600;
++  line-height: 1.3;
++  color: var(--lcd-ink-strong, var(--color-text-primary));
++  overflow-wrap: anywhere;
++}
++
++.lcd-member-tooltip-status {
++  display: inline-flex;
++  align-items: center;
++  gap: 0.3rem;
++  flex: none;
++  font-size: 0.6875rem;
++  line-height: 1.2;
++  color: var(--lcd-dim, var(--color-text-secondary));
++  white-space: nowrap;
++}
++
++.lcd-member-tooltip-status::before {
++  content: "";
++  width: 0.375rem;
++  height: 0.375rem;
++  flex: none;
++  background: var(--lcd-ink, currentColor);
++}
++
++.lcd-member-tooltip-status[data-tone="active"] {
++  font-weight: 600;
++  color: var(--lcd-ink-strong, var(--color-text-primary));
++}
++
++.lcd-member-tooltip-status[data-tone="active"]::before {
++  background: var(--lcd-run, currentColor);
++}
++
++.lcd-member-tooltip-status[data-tone="attention"] {
++  color: var(--lcd-wait, #b45309);
++}
++
++.lcd-member-tooltip-status[data-tone="attention"]::before {
++  background: var(--lcd-wait, #b45309);
++}
++
++.lcd-member-tooltip-status[data-tone="stopped"] {
++  color: var(--lcd-muted, var(--color-text-muted));
++}
++
++.lcd-member-tooltip-status[data-tone="stopped"]::before {
++  background: transparent;
++  border: 1px solid var(--lcd-muted, currentColor);
++}
++
++.lcd-member-tooltip-model {
++  display: flex;
++  align-items: center;
++  gap: 0.4rem;
++  padding-top: 0.375rem;
++  border-top: 1px solid var(--lcd-rule, var(--glass-border-subtle));
++}
++
++.lcd-member-tooltip-model-label {
++  flex: none;
++  font-size: 0.6875rem;
++  line-height: 1.2;
++  color: var(--lcd-muted, var(--color-text-muted));
++}
++
++.lcd-member-tooltip-model-value {
++  min-width: 0;
++  flex: 1 1 auto;
++  padding: 0.125rem 0.375rem;
++  border: 1px solid var(--lcd-rule, var(--glass-border-subtle));
++  background: var(--lcd-panel, var(--color-bg-secondary));
++  font-family: var(--lcd-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
++  font-size: 0.6875rem;
++  font-weight: 600;
++  line-height: 1.3;
++  color: var(--lcd-ink-strong, var(--color-text-primary));
++  overflow-wrap: anywhere;
++}
++
++.lcd-member-tooltip-model-value[data-muted] {
++  border-style: dashed;
++  background: transparent;
++  font-weight: 400;
++  color: var(--lcd-muted, var(--color-text-muted));
++}
++
++.lcd-member-tooltip-model-source {
++  flex: none;
++  font-size: 0.625rem;
++  line-height: 1.2;
++  letter-spacing: 0.02em;
++  color: var(--lcd-muted, var(--color-text-muted));
++  white-space: nowrap;
++}
++
++.lcd-member-tooltip-meta {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 0.25rem 0.6rem;
++  padding-top: 0.35rem;
++  border-top: 1px dashed var(--lcd-rule, var(--glass-border-subtle));
++  font-size: 0.6875rem;
++  line-height: 1.3;
++  color: var(--lcd-muted, var(--color-text-muted));
++}
++
++.lcd-member-tooltip-error {
++  color: var(--lcd-danger, #dc2626);
++  overflow-wrap: anywhere;
++}
++
++.lcd-member-tooltip-quota {
++  display: flex;
++  align-items: center;
++  gap: 0.4rem;
++  padding-top: 0.35rem;
++  border-top: 1px dashed var(--lcd-rule, var(--glass-border-subtle));
++}
++
++.lcd-member-tooltip-quota-items {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 0.3rem;
++  min-width: 0;
++  flex: 1 1 auto;
++}
++
++.lcd-member-tooltip-quota-pill {
++  display: inline-flex;
++  align-items: baseline;
++  gap: 0.2rem;
++  padding: 0.1rem 0.35rem;
++  border: 1px solid var(--lcd-rule, var(--glass-border-subtle));
++  background: var(--lcd-panel, var(--color-bg-secondary));
++  font-family: var(--lcd-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
++  font-size: 0.65rem;
++  font-weight: 600;
++  line-height: 1.25;
++  color: var(--lcd-ink-strong, var(--color-text-primary));
++  white-space: nowrap;
++}
++
++.lcd-member-tooltip-quota-pill[data-tone="warn"] {
++  border-color: var(--lcd-wait, #b45309);
++  color: var(--lcd-wait, #b45309);
++}
++
++.lcd-member-tooltip-quota-pill[data-tone="low"] {
++  border-color: var(--lcd-danger, #dc2626);
++  color: var(--lcd-danger, #dc2626);
++}
++
++.lcd-member-tooltip-quota-reset {
++  font-weight: 400;
++  color: var(--lcd-muted, var(--color-text-muted));
++}
++
++.lcd-member-tooltip-quota-muted {
++  font-size: 0.6875rem;
++  color: var(--lcd-muted, var(--color-text-muted));
++}
++
++/* Antigravity official subscription quota panel inside AgentTab */
++.lcd-agy-usage {
++  background: var(--lcd-bg, transparent);
++}
++
++.lcd-agy-usage-header {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 0.5rem;
++  flex-wrap: wrap;
++}
++
++.lcd-agy-usage-title-wrap {
++  display: inline-flex;
++  align-items: center;
++  gap: 0.4rem;
++  min-width: 0;
++}
++
++.lcd-agy-usage-title {
++  font-size: 0.75rem;
++  font-weight: 600;
++  color: var(--lcd-ink-strong, var(--color-text-primary));
++}
++
++.lcd-agy-usage-badge,
++.lcd-agy-usage-stale {
++  padding: 0.05rem 0.35rem;
++  border: 1px solid var(--lcd-rule, var(--glass-border-subtle));
++  background: var(--lcd-panel, var(--color-bg-secondary));
++  font-family: var(--lcd-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
++  font-size: 0.625rem;
++  line-height: 1.3;
++  color: var(--lcd-muted, var(--color-text-muted));
++}
++
++.lcd-agy-usage-stale {
++  border-color: var(--lcd-wait, #b45309);
++  color: var(--lcd-wait, #b45309);
++}
++
++.lcd-agy-usage-actions {
++  display: inline-flex;
++  align-items: center;
++  gap: 0.45rem;
++}
++
++.lcd-agy-usage-updated {
++  font-size: 0.6875rem;
++  color: var(--lcd-muted, var(--color-text-muted));
++}
++
++.lcd-agy-usage-groups {
++  display: grid;
++  grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
++  gap: 0.5rem;
++  margin-top: 0.5rem;
++}
++
++.lcd-agy-usage-group {
++  display: flex;
++  flex-direction: column;
++  gap: 0.4rem;
++  padding: 0.45rem 0.55rem;
++  border: 1px solid var(--lcd-rule, var(--glass-border-subtle));
++  background: var(--lcd-raised, var(--color-bg-secondary));
++}
++
++.lcd-agy-usage-group-name {
++  font-size: 0.6875rem;
++  font-weight: 600;
++  color: var(--lcd-ink-strong, var(--color-text-primary));
++  letter-spacing: 0.01em;
++}
++
++.lcd-agy-usage-buckets {
++  display: flex;
++  flex-direction: column;
++  gap: 0.4rem;
++}
++
++.lcd-agy-usage-bucket {
++  display: flex;
++  flex-direction: column;
++  gap: 0.2rem;
++}
++
++.lcd-agy-usage-bucket-row {
++  display: flex;
++  align-items: baseline;
++  justify-content: space-between;
++  gap: 0.5rem;
++}
++
++.lcd-agy-usage-window {
++  font-size: 0.6875rem;
++  color: var(--lcd-dim, var(--color-text-secondary));
++}
++
++.lcd-agy-usage-pct {
++  font-family: var(--lcd-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
++  font-size: 0.75rem;
++  font-weight: 600;
++  color: var(--lcd-ink-strong, var(--color-text-primary));
++}
++
++.lcd-agy-usage-pct[data-tone="warn"] {
++  color: var(--lcd-wait, #b45309);
++}
++
++.lcd-agy-usage-pct[data-tone="low"] {
++  color: var(--lcd-danger, #dc2626);
++}
++
++.lcd-agy-usage-bar {
++  height: 0.3125rem;
++  width: 100%;
++  background: var(--lcd-panel-2, var(--color-bg-tertiary));
++  border: 1px solid var(--lcd-rule, var(--glass-border-subtle));
++  overflow: hidden;
++}
++
++.lcd-agy-usage-bar-fill {
++  display: block;
++  height: 100%;
++  background: var(--lcd-ink, currentColor);
++  transition: width 180ms ease;
++}
++
++.lcd-agy-usage-bar-fill[data-tone="warn"] {
++  background: var(--lcd-wait, #b45309);
++}
++
++.lcd-agy-usage-bar-fill[data-tone="low"] {
++  background: var(--lcd-danger, #dc2626);
++}
++
++.lcd-agy-usage-reset {
++  display: flex;
++  align-items: baseline;
++  justify-content: space-between;
++  gap: 0.5rem;
++  font-size: 0.625rem;
++  line-height: 1.3;
++  color: var(--lcd-muted, var(--color-text-muted));
++}
++
++.lcd-agy-usage-reset-clock {
++  font-family: var(--lcd-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
++  white-space: nowrap;
++}
++
++.lcd-agy-usage-error {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 0.5rem;
++  margin-top: 0.45rem;
++  padding: 0.35rem 0.5rem;
++  border: 1px solid var(--lcd-danger, #dc2626);
++  font-size: 0.6875rem;
++  color: var(--lcd-danger, #dc2626);
++}
++
++.lcd-agy-usage-retry {
++  flex: none;
++  padding: 0.1rem 0.45rem;
++  border: 1px solid currentColor;
++  background: transparent;
++  font-size: 0.6875rem;
++  font-weight: 600;
++  color: inherit;
++  cursor: pointer;
++}
++
+ /* Unanchored floating surfaces use the medium shadow to say they sit above the page.
+    Modal frames already have a scrim and stay flat. */
+ :root[data-ui-style="lcd"]

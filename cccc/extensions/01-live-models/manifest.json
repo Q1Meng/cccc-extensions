@@ -1,0 +1,32 @@
+{
+  "id": "01-live-models",
+  "title": "Magpie 独立选模、Codex 会话恢复与原生 ACP 选模",
+  "version": "1.0.0",
+  "base": "0.4.91",
+  "requires": [],
+  "files": [
+    "crates/cccc-daemon/Cargo.toml",
+    "crates/cccc-daemon/src/ops/codex_voice_analyst.rs",
+    "crates/cccc-daemon/src/ops/codex_voice_analyst/acp.rs",
+    "crates/cccc-daemon/src/ops/codex_voice_analyst/antigravity.rs",
+    "crates/cccc-daemon/src/ops/codex_voice_analyst/launch_codex.rs",
+    "crates/cccc-daemon/src/ops/codex_voice_analyst/launch_command.rs",
+    "crates/cccc-daemon/src/ops/codex_voice_analyst/launch_pi.rs",
+    "crates/cccc-daemon/src/ops/codex_voice_analyst/live_models.rs",
+    "crates/cccc-daemon/src/ops/codex_voice_analyst/pi_magpie.mjs",
+    "crates/cccc-daemon/src/ops/codex_voice_analyst/tests/unit.rs",
+    "crates/cccc-daemon/src/ops/local_headless/mod.rs",
+    "crates/cccc-daemon/src/ops/local_headless/supervisor.rs",
+    "crates/cccc-daemon/src/ops/magpie.rs",
+    "crates/cccc-daemon/src/ops/mod.rs",
+    "crates/cccc-daemon/src/ops/runtime_state.rs",
+    "crates/cccc-daemon/src/session_owner/backend.rs",
+    "crates/cccc-daemon/src/session_owner/facade.rs",
+    "crates/cccc-daemon/src/session_owner/protocol.rs",
+    "web/src/components/AgentTab.tsx",
+    "web/src/components/headless/LiveModelPicker.test.tsx",
+    "web/src/components/headless/LiveModelPicker.tsx",
+    "web/src/components/modals/ActorConfigModal.tsx"
+  ],
+  "sha256": "afd54b9a817e0d09d724cbc7df0a815baeb6351d9fd82b06bf0c3abfc14b2ce3"
+}

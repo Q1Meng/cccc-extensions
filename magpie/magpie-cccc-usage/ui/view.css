@@ -1,0 +1,109 @@
+:root {
+  color-scheme: light dark;
+  --text: light-dark(#192629, #edf3f4);
+  --muted: light-dark(#5e7078, #a5b6bd);
+  --line: light-dark(#dee6e9, #354148);
+  --surface: light-dark(#fff, #1a2125);
+  --soft: light-dark(#f3f6f7, #232d32);
+  --accent: light-dark(#087664, #59d9bc);
+  --wash: light-dark(#e5f5f0, #173a34);
+  --alert: light-dark(#b34a19, #ffad77);
+  color: var(--text);
+  font: 14px/1.5 Inter, system-ui, "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+* { box-sizing: border-box }
+body { margin: 0; padding: clamp(12px, 2.6vw, 34px) }
+main { margin: auto; max-width: 1220px; container-type: inline-size }
+header, .toolbar, .filters, .tabs, #summary {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 9px;
+}
+header, .toolbar { justify-content: space-between }
+h1, p { margin: 0 }
+h1 { font-size: 22px; font-weight: 680; letter-spacing: -.04em }
+p, small, label, .caption, .colheads, .notes, #summary { font-size: 12px; color: var(--muted) }
+#stamp { margin-top: 3px }
+button, select {
+  color: inherit; font: inherit; cursor: pointer;
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: 8px; padding: 6px 12px; max-width: 100%;
+}
+button:hover, select:hover { border-color: var(--accent) }
+button:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+select { font-size: 13px; padding: 7px 10px; max-width: min(100%, 220px); text-overflow: ellipsis }
+#group { font-weight: 600 }
+.filters { margin: 18px 0 15px }
+.tabs { background: var(--soft); border-radius: 9px; padding: 3px; gap: 2px; flex-wrap: nowrap }
+.tabs button { white-space: nowrap; border: 0; font-size: 13px; padding: 5px 12px; background: none; color: var(--muted) }
+.tabs button[aria-pressed="true"] { background: var(--surface); color: var(--accent); box-shadow: 0 1px 3px #12232e1a; font-weight: 650 }
+.period { margin-left: auto }
+#warning:not(:empty) { color: var(--alert); margin-bottom: 12px }
+#cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px }
+.card, #report { border: 1px solid var(--line); border-radius: 14px; background: var(--surface) }
+.card { padding: 15px 17px; display: grid; gap: 4px; align-content: start }
+.card strong { font-size: clamp(22px, 2.65cqw, 30px); line-height: 1.5; letter-spacing: -.035em; overflow-wrap: anywhere }
+.card:first-child { background: var(--wash); border-color: transparent }
+.card:first-child strong, .cost { color: var(--accent) }
+.card .caption { font-weight: 550 }
+#report { margin: 16px 0 12px; overflow: hidden }
+.toolbar { padding: 13px 16px }
+#order { font-size: 12px }
+.colheads, .entry {
+  display: grid;
+  grid-template-columns: minmax(160px, 1.7fr) .76fr 1.07fr 1fr .8fr .94fr 1fr;
+  gap: 12px; align-items: center; text-align: right;
+  padding: 12px 18px; border-top: 1px solid var(--line);
+}
+.colheads { padding-block: 9px; background: var(--soft) }
+.entry { width: 100%; border: 0; border-top: 1px solid var(--line); border-radius: 0; font-size: 13px }
+.entry:hover, .entry[aria-expanded="true"] { background: var(--soft); border-color: var(--line) }
+.entry:focus-visible { outline-offset: -3px }
+.entry > span, .colheads > span { min-width: 0 }
+.entry > span:first-child, .colheads > span:first-child { text-align: left }
+.entry strong { display: block; font-weight: 630 }
+.entry small, .detail small { display: block; margin-top: 2px }
+.entry .name { display: grid; grid-template-columns: 12px minmax(0, 1fr); text-align: left; align-items: center; gap: 6px }
+.name::before { content: "›"; color: var(--muted); font-size: 19px; line-height: 1; text-align: center }
+.entry[aria-expanded="true"] .name::before { transform: rotate(90deg) }
+.name small, .name strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.bar { display: block; background: var(--line); height: 4px; border-radius: 3px; margin-top: 7px; overflow: hidden }
+.bar i { display: block; height: 100%; border-radius: 3px; background: var(--accent) }
+.alert { color: var(--alert) }
+.detail { background: var(--soft); padding: 5px 20px 16px 36px; overflow-wrap: anywhere }
+.detail dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(133px, 100%), 1fr)); gap: 12px; margin: 8px 0 14px }
+.detail dt { color: var(--muted); font-size: 12px }
+.detail dd { margin: 3px 0; font-weight: 580; font-size: 13px }
+.detail p { margin-top: 6px }
+.detail p + .subrow { margin-top: 10px }
+.subrow { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 5px; border-top: 1px solid var(--line); padding: 7px 0; font-size: 12px }
+#summary { border-top: 1px solid var(--line); padding: 13px 18px; column-gap: 20px }
+#summary b { font-weight: 600; color: var(--text) }
+.notes { line-height: 1.75; padding: 4px 3px 10px }
+.notes summary { cursor: pointer; width: fit-content }
+.notes p { margin-top: 6px; max-width: 920px }
+.empty { text-align: center; padding: 32px 18px }
+html[data-magpie-panel] body { padding: 4px 2px }
+html[data-magpie-panel] h1 { font-size: 16px }
+@container (max-width: 865px) {
+  .period { margin-left: 0 }
+  .entry, .colheads { grid-template-columns: minmax(135px, 1.5fr) .74fr 1fr 1fr 1fr; gap: 8px; padding-inline: 12px }
+  .entry > :nth-child(4), .entry > :nth-child(5), .colheads > :nth-child(4), .colheads > :nth-child(5) { display: none }
+  .card { padding: 12px }
+  #cards { gap: 8px; grid-template-columns: repeat(2, minmax(0, 1fr)) }
+}
+@container (max-width: 600px) {
+  header { flex-wrap: nowrap }
+  #reload { flex-shrink: 0 }
+  #stamp { max-width: 188px }
+  .colheads { display: none }
+  .filters { gap: 7px }
+  .toolbar { padding: 10px }
+  .tabs button { padding-inline: 9px }
+  .entry { grid-template-columns: minmax(100px, 1.3fr) minmax(74px, 1fr) minmax(72px, .82fr) }
+  .entry > :nth-child(2), .entry > :nth-child(6) { display: none }
+  .name strong, .name small { white-space: normal; overflow-wrap: anywhere }
+  .detail { padding: 6px 14px 14px }
+  .card strong { font-size: 21px }
+  #member, #group { max-width: calc(50% - 4px) }
+  #summary { gap: 7px 14px; padding: 12px }
+}

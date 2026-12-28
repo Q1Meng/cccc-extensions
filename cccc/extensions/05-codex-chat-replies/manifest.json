@@ -1,0 +1,37 @@
+{
+  "id": "05-codex-chat-replies",
+  "title": "Codex 群聊发送确认与终端答复",
+  "version": "1.0.0",
+  "base": "0.4.91",
+  "requires": [
+    "04-group-chat-visibility"
+  ],
+  "files": [
+    "crates/cccc-daemon/src/ops/actor_delivery.rs",
+    "crates/cccc-daemon/src/ops/actor_delivery_render.rs",
+    "crates/cccc-daemon/src/ops/actor_delivery_worker.rs",
+    "crates/cccc-daemon/src/ops/codex_voice_analyst/control.rs",
+    "crates/cccc-daemon/src/ops/local_headless/codex_chat.rs",
+    "crates/cccc-daemon/src/ops/local_headless/codex_chat/tests.rs",
+    "crates/cccc-daemon/src/ops/local_headless/managed_reader.rs",
+    "crates/cccc-daemon/src/ops/local_headless/mod.rs",
+    "crates/cccc-daemon/src/ops/local_headless/notice_gate_tests.rs",
+    "crates/cccc-daemon/src/ops/local_headless/output.rs",
+    "crates/cccc-daemon/src/ops/local_headless/output_tests.rs",
+    "crates/cccc-daemon/src/ops/local_headless/shutdown_tests.rs",
+    "crates/cccc-daemon/src/ops/local_headless/supervisor.rs",
+    "crates/cccc-daemon/src/ops/local_headless/viewer_detach_tests.rs",
+    "crates/cccc-daemon/src/ops/runtime_state.rs",
+    "crates/cccc-daemon/src/session_owner/backend.rs",
+    "crates/cccc-daemon/src/session_owner/facade.rs",
+    "crates/cccc-daemon/src/session_owner/protocol.rs",
+    "crates/cccc-web/src/routes/headless.rs",
+    "web/src/components/MessageBubble.tsx",
+    "web/src/components/messageBubble/CodexChat.test.tsx",
+    "web/src/components/messageBubble/CodexChat.tsx",
+    "web/src/i18n/locales/en/chat.json",
+    "web/src/i18n/locales/zh/chat.json",
+    "web/src/pages/chat/ChatTab.tsx"
+  ],
+  "sha256": "d339a6b84a2007374c224b842651ae0cd251e76230f9f26403d343589b429481"
+}

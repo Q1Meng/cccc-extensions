@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>CCCC 小组用量</title>
+  <link rel="stylesheet" href="view.css">
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1>CCCC 小组用量</h1>
+        <p id="stamp" aria-live="polite">读取本机统计中…</p>
+      </div>
+      <button id="reload" title="重新读取最近一次同步的统计" type="button">刷新</button>
+    </header>
+    <section class="filters" aria-label="统计范围">
+      <select id="group" aria-label="选择 CCCC 小组"></select>
+      <select id="member" aria-label="筛选成员"></select>
+      <select id="source" aria-label="数据来源">
+        <option value="">全部来源</option>
+        <option value="gateway">Magpie 网关</option>
+        <option value="native">原生用量日志</option>
+      </select>
+      <div class="tabs period" id="period" role="group" aria-label="时间范围">
+        <button type="button" data-value="1">今天</button>
+        <button type="button" data-value="7">7 天</button>
+        <button type="button" data-value="30">30 天</button>
+        <button type="button" data-value="0" aria-pressed="true">全部</button>
+      </div>
+    </section>
+    <p id="warning" role="status"></p>
+    <div id="cards"></div>
+    <section id="report" aria-label="用量明细">
+      <div class="toolbar">
+        <div class="tabs" id="mode" role="group" aria-label="明细分组">
+          <button data-value="actor" type="button" aria-pressed="true">按成员</button>
+          <button data-value="model" type="button">按模型</button>
+          <button data-value="day" type="button">按日期</button>
+        </div>
+        <select id="order" aria-label="排序">
+          <option value="cost">费用从高到低</option>
+          <option value="total">Token 从高到低</option>
+          <option value="requests">请求从多到少</option>
+          <option value="plain">累计请求体从大到小</option>
+        </select>
+      </div>
+      <div id="rows"></div>
+      <div id="summary"></div>
+    </section>
+    <details class="notes">
+      <summary>统计口径与覆盖范围</summary>
+      <p>按 CCCC 小组内的原生会话 ID 或响应 ID 匹配 Magpie 用量。只计入归属明确的记录，包含已结束且保留标识的会话。时间按本机自然日计算。</p>
+      <p>输入含未缓存输入、缓存读取和缓存写入。总 Token 为输入加输出，推理 Token 在输出中单列。缓存命中率按缓存读取占全部输入的比例计算。</p>
+      <p>每条请求按网关记录的单份请求体大小计入，重试只计一次。展开各行可查看最近一次的请求体大小和记录覆盖数。原生日志可能缺少字节数或 HTTP 状态。</p>
+      <p>费用来自 Magpie 的美元估算，按有报价的记录汇总。订阅积分单列。</p>
+    </details>
+  </main>
+  <script src="_magpie/bridge.js"></script>
+  <script src="snapshot.js"></script>
+  <script src="view.js"></script>
+</body>
+</html>

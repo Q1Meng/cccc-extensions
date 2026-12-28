@@ -1,0 +1,18 @@
+{
+  "id": "quota-rules",
+  "title": "额度排序与告警规则",
+  "api": 1,
+  "version": "1.0.1",
+  "core": "0.4",
+  "requires": [
+    "02-member-insights"
+  ],
+  "quota": {
+    "low": 15,
+    "warn": 35,
+    "order": [
+      "5h",
+      "weekly"
+    ]
+  }
+}

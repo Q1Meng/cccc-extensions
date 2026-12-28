@@ -1,0 +1,24 @@
+{
+  "id": "02-member-insights",
+  "title": "成员模型悬停提示与 Antigravity 订阅额度卡片",
+  "version": "1.0.0",
+  "base": "0.4.91",
+  "requires": [
+    "01-live-models"
+  ],
+  "files": [
+    "crates/cccc-web/src/routes/antigravity_usage.rs",
+    "crates/cccc-web/src/routes/mod.rs",
+    "web/src/components/AgentTab.tsx",
+    "web/src/components/HoverTooltip.tsx",
+    "web/src/components/headless/AntigravityUsageCard.test.tsx",
+    "web/src/components/headless/AntigravityUsageCard.tsx",
+    "web/src/components/headless/antigravityUsage.ts",
+    "web/src/pages/chat/RuntimeDock.modelTooltip.test.tsx",
+    "web/src/pages/chat/RuntimeDock.row.test.tsx",
+    "web/src/pages/chat/RuntimeDock.tsx",
+    "web/src/pages/chat/useRuntimeDockActorModel.ts",
+    "web/src/styles/lcd.css"
+  ],
+  "sha256": "71d490381565299f215b2b6eaafca8ab08f768270f6f81aec9d962753ba857fd"
+}

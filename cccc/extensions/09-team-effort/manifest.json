@@ -1,0 +1,33 @@
+{
+  "id": "09-team-effort",
+  "title": "总工程师分工与按任务调档",
+  "version": "1.0.0",
+  "base": "0.4.91",
+  "requires": [
+    "08-magpie-global"
+  ],
+  "files": [
+    "crates/cccc-contracts/src/message_args.rs",
+    "crates/cccc-daemon/src/ops/actor_delivery.rs",
+    "crates/cccc-daemon/src/ops/local_headless/chat_permissions.rs",
+    "crates/cccc-daemon/src/ops/local_headless/chat_permissions/tests.rs",
+    "crates/cccc-daemon/src/ops/local_headless/managed_reader.rs",
+    "crates/cccc-daemon/src/ops/local_headless/mod.rs",
+    "crates/cccc-daemon/src/ops/local_headless/notice_gate_tests.rs",
+    "crates/cccc-daemon/src/ops/local_headless/output.rs",
+    "crates/cccc-daemon/src/ops/local_headless/output_tests.rs",
+    "crates/cccc-daemon/src/ops/local_headless/shutdown_tests.rs",
+    "crates/cccc-daemon/src/ops/local_headless/supervisor.rs",
+    "crates/cccc-daemon/src/ops/local_headless/team_assignment.rs",
+    "crates/cccc-daemon/src/ops/local_headless/team_effort.rs",
+    "crates/cccc-daemon/src/ops/local_headless/team_effort/tests.rs",
+    "crates/cccc-daemon/src/ops/local_headless/viewer_detach_tests.rs",
+    "crates/cccc-daemon/src/ops/messaging.rs",
+    "crates/cccc-mcp/src/mapping.rs",
+    "resources/mcp_tools.json",
+    "web/src/components/headless/LiveModelPicker.test.tsx",
+    "web/src/components/headless/LiveModelPicker.tsx",
+    "web/src/components/headless/liveModelCatalog.ts"
+  ],
+  "sha256": "92085630512ef8cadadb1edc0199b8cd05fde084a23972181f264ced25222c4a"
+}

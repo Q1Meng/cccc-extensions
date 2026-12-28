@@ -1,0 +1,249 @@
+diff --git a/crates/cccc-daemon/src/lib.rs b/crates/cccc-daemon/src/lib.rs
+--- a/crates/cccc-daemon/src/lib.rs
++++ b/crates/cccc-daemon/src/lib.rs
+@@ -48,6 +48,13 @@
+         .map(|binding| (binding.host, binding.port))
+ }
+ 
++/// The local Magpie gateway's model catalog for global (Chet / Voice) Runtime settings.
++/// Returns only the same display-safe model fields as the member model picker.
++pub async fn magpie_model_catalog() -> std::io::Result<serde_json::Value> {
++    let models = crate::ops::magpie::models(None, None).await?;
++    serde_json::to_value(models).map_err(std::io::Error::other)
++}
++
+ pub use crate::ops::web_bearer;
+ 
+ /// Opt-in, compatibility-pinned Codex Realtime Voice building blocks.
+diff --git a/crates/cccc-web/src/routes/mod.rs b/crates/cccc-web/src/routes/mod.rs
+--- a/crates/cccc-web/src/routes/mod.rs
++++ b/crates/cccc-web/src/routes/mod.rs
+@@ -31,6 +31,7 @@
+ mod im_authorization;
+ mod local_session_controls;
+ mod local_sessions;
++mod magpie_models;
+ mod membership;
+ mod message_pins;
+ mod messaging;
+@@ -107,6 +108,7 @@
+         .merge(groups::routes())
+         .merge(local_sessions::routes())
+         .merge(session_nodes::routes())
++        .merge(magpie_models::routes())
+         .merge(group_copy::routes())
+         .merge(actors::routes())
+         .merge(antigravity_usage::routes())
+diff --git a/crates/cccc-web/src/routes/magpie_models.rs b/crates/cccc-web/src/routes/magpie_models.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/cccc-web/src/routes/magpie_models.rs
+@@ -0,0 +1,22 @@
++use axum::routing::get;
++use axum::{Json, Router};
++
++use crate::api::{ApiError, ApiResult};
++use crate::AppState;
++
++pub fn routes() -> Router<AppState> {
++    Router::new().route("/api/v1/magpie/models", get(catalog))
++}
++
++async fn catalog() -> ApiResult {
++    match cccc_daemon::magpie_model_catalog().await {
++        Ok(models) => Ok(Json(serde_json::json!({
++            "ok": true,
++            "result": {"models": models}
++        }))),
++        Err(error) => Err(ApiError::unavailable(
++            "magpie_catalog_unavailable",
++            format!("无法读取本机 Magpie 的模型目录：{error}"),
++        )),
++    }
++}
+diff --git a/web/src/components/modals/StructuredRuntimeSettingsFields.tsx b/web/src/components/modals/StructuredRuntimeSettingsFields.tsx
+--- a/web/src/components/modals/StructuredRuntimeSettingsFields.tsx
++++ b/web/src/components/modals/StructuredRuntimeSettingsFields.tsx
+@@ -14,6 +14,7 @@
+ import { runtimeSetupHintKey } from "../../utils/runtimeModes";
+ import { ANTIGRAVITY_ACP_LOGIN } from "../../utils/commandError";
+ import { CommandWords } from "../CommandWords";
++import { MagpieGlobalModelPicker } from "./MagpieGlobalModelPicker";
+ import {
+   structuredVoiceRuntimes,
+   structuredVoiceRuntimeLabel,
+@@ -176,6 +177,7 @@
+           </div>
+         </details>
+       )}
++      <MagpieGlobalModelPicker form={form} />
+     </SettingsCard>
+   );
+ }
+diff --git a/web/src/components/modals/MagpieGlobalModelPicker.tsx b/web/src/components/modals/MagpieGlobalModelPicker.tsx
+new file mode 100644
+--- /dev/null
++++ b/web/src/components/modals/MagpieGlobalModelPicker.tsx
+@@ -0,0 +1,162 @@
++import { useEffect, useState } from "react";
++import { useTranslation } from "react-i18next";
++
++import { apiJson } from "../../services/api/base";
++import { levelLabel } from "../headless/liveModelCatalog";
++import { Button } from "../ui/button";
++import type { StructuredRuntimeForm } from "./StructuredRuntimeSettingsFields";
++
++type MagpieModel = {
++  id: string;
++  name: string;
++  provider?: string | null;
++  provider_name?: string | null;
++  efforts?: string[] | null;
++};
++
++function quoted(value: string): string {
++  return /\s/.test(value) ? `"${value.replace(/"/g, '\\"')}"` : value;
++}
++
++export function magpieModelFromCommand(command: string): string {
++  const match = command.match(/(?:^|\s)--model(?:\s+|=)(?:"([^"]+)"|(\S+))/);
++  return match ? (match[1] ?? match[2] ?? "") : "";
++}
++
++export function magpieThinkingFromCommand(command: string): string {
++  const match = command.match(/(?:^|\s)--thinking(?:\s+|=)(?:"([^"]+)"|(\S+))/);
++  return match ? (match[1] ?? match[2] ?? "") : "";
++}
++
++export function magpiePiCommand(model: string, effort: string): string {
++  return "pi --provider magpie --model " + quoted(model) + (effort ? " --thinking " + effort : "");
++}
++
++/**
++ * Global Runtime settings (Chet, Voice Secretary) have a command field, not the
++ * member-only LiveModelPicker. Offer the same local Magpie catalog here and
++ * write a Pi command that goes through 127.0.0.1:3425.
++ */
++export function MagpieGlobalModelPicker({ form }: { form: StructuredRuntimeForm }) {
++  const { i18n } = useTranslation();
++  const zh = !!i18n.language?.startsWith("zh");
++  const [models, setModels] = useState<MagpieModel[]>([]);
++  const [loading, setLoading] = useState(false);
++  const [error, setError] = useState("");
++  const [model, setModel] = useState("");
++  const [level, setLevel] = useState("");
++  const [notice, setNotice] = useState("");
++
++  useEffect(() => {
++    if (form.mode !== "custom") return;
++    let live = true;
++    setLoading(true);
++    void apiJson<{ models: MagpieModel[] }>("/api/v1/magpie/models")
++      .then((result) => {
++        if (!live) return;
++        if (!result.ok) {
++          setError(result.error.message);
++          return;
++        }
++        setModels(result.result.models);
++        setError("");
++      })
++      .catch(() => {
++        if (live) setError(zh ? "无法读取 Magpie 模型目录" : "Could not read the Magpie catalog.");
++      })
++      .finally(() => {
++        if (live) setLoading(false);
++      });
++    return () => {
++      live = false;
++    };
++  }, [form.mode, zh]);
++
++  useEffect(() => {
++    setModel(magpieModelFromCommand(form.settings.command));
++    setLevel(magpieThinkingFromCommand(form.settings.command));
++  }, [form.settings.command]);
++
++  if (form.mode !== "custom") return null;
++  const picked = models.find((item) => item.id === model);
++  const levels = picked?.efforts ?? [];
++  const disabled = form.editingDisabled || loading;
++
++  return (
++    <section
++      className="min-w-0 space-y-2 border-t border-[var(--glass-border-subtle)] pt-4"
++      data-magpie-global-model-picker
++    >
++      <p className="text-sm font-semibold">
++        {zh ? "Magpie 网关模型（全局 Runtime）" : "Magpie gateway model (global Runtime)"}
++      </p>
++      <p className="text-xs leading-5 text-[var(--color-text-muted)]">
++        {zh
++          ? "从本机 Magpie 网关的模型目录选择：会把此全局 Runtime 的运行时设为 Pi，并写入走本机网关的启动命令。"
++          : "Pick from the local Magpie gateway catalog: sets this global Runtime to Pi with a command that uses the local gateway."}
++      </p>
++      <div className="flex flex-wrap items-center gap-2">
++        <select
++          aria-label={zh ? "Magpie 网关模型" : "Magpie gateway model"}
++          className="glass-input min-w-0 flex-[2_1_18rem] rounded-lg border px-2 py-1 text-[13px]"
++          value={model}
++          disabled={disabled || !models.length}
++          onChange={(event) => {
++            setModel(event.target.value);
++            setLevel("");
++            setNotice("");
++          }}
++        >
++          <option value="">
++            {loading
++              ? zh
++                ? "正在读取…"
++                : "Loading…"
++              : zh
++                ? "选择 Magpie 网关模型…"
++                : "Choose a Magpie gateway model…"}
++          </option>
++          {models.map((item) => (
++            <option key={item.id} value={item.id}>
++              {(item.name || item.id) + " · " + (item.provider_name || item.provider || "magpie")}
++            </option>
++          ))}
++        </select>
++        {levels.length > 0 && (
++          <select
++            aria-label={zh ? "思考强度" : "Reasoning effort"}
++            className="glass-input rounded-lg border px-2 py-1 text-[13px]"
++            value={level}
++            disabled={disabled}
++            onChange={(event) => setLevel(event.target.value)}
++          >
++            <option value="">{zh ? "思考强度：跟随" : "Effort: inherited"}</option>
++            {levels.map((value) => (
++              <option key={value} value={value}>
++                {levelLabel(value, zh)}
++              </option>
++            ))}
++          </select>
++        )}
++        <Button
++          type="button"
++          size="sm"
++          disabled={disabled || !model}
++          onClick={() => {
++            form.setRuntime("pi");
++            form.setCommand(magpiePiCommand(model, level));
++            setNotice(zh ? "已填入 Pi 的 Magpie 命令，保存后生效。" : "Pi + Magpie command filled in; save to apply.");
++          }}
++        >
++          {zh ? "使用 Magpie 模型" : "Use Magpie model"}
++        </Button>
++      </div>
++      {error && (
++        <p role="alert" className="text-xs text-rose-500">
++          {error}
++        </p>
++      )}
++      {notice && <p className="text-xs text-emerald-600 dark:text-emerald-400">{notice}</p>}
++    </section>
++  );
++}

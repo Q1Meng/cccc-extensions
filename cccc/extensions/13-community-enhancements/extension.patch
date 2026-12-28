@@ -1,0 +1,986 @@
+diff --git a/crates/cccc-core/src/extensions.rs b/crates/cccc-core/src/extensions.rs
+index eb4cca6..39b2a4c 100644
+--- a/crates/cccc-core/src/extensions.rs
++++ b/crates/cccc-core/src/extensions.rs
+@@ -132,6 +132,8 @@ impl Default for Selection {
+     fn default() -> Self {
+         let installed = catalog().iter().map(|p| (p.id.clone(), "builtin".into())).collect();
+         let mut disabled = BTreeSet::new();
++        // Opt-in by default so non-numbered rosters stay unchanged until enabled.
++        disabled.insert("member-numbering".into());
+         if option_env!("CCCC_CORE_ONLY") == Some("1") {
+             disabled.insert("02-member-insights".into());
+         }
+@@ -225,10 +227,11 @@ impl Registry {
+         json!({"revision":revision,"enabled":self.enabled,"replies":replies,"quota":quota})
+     }
+ 
+-    fn view(&self, dir: &Path, state: &Selection) -> Value {
++    fn view(&self, home: &HomeLayout, dir: &Path, state: &Selection) -> Value {
+         json!({"runtime":self.runtime(state.revision), "catalog":catalog(),
+             "installed":self.plugins.values().collect::<Vec<_>>(), "disabled":state.disabled,
+-            "problems":self.problems,"setup":state.setup,"search_ready":dir.join("keenable.json").is_file()})
++            "problems":self.problems,"setup":state.setup,"search_ready":dir.join("keenable.json").is_file(),
++            "team_policies":setup::list_team_policies(home)})
+     }
+ }
+ 
+@@ -254,7 +257,7 @@ pub fn read(home: &HomeLayout, admin: bool) -> io::Result<Value> {
+     let dir = directory(home);
+     let state = selection(&dir)?;
+     let registry = Registry::load(&dir, &state);
+-    if admin { return Ok(registry.view(&dir, &state)); }
++    if admin { return Ok(registry.view(home, &dir, &state)); }
+     let mut runtime = registry.runtime(state.revision);
+     runtime["first_run"] = json!(!state.setup);
+     Ok(runtime)
+@@ -349,6 +352,6 @@ pub fn change(home: &HomeLayout, body: Value) -> io::Result<Value> {
+         }
+         state.revision += 1;
+         fs::write_json(&dir.join("selection.json"), &state)?;
+-        Ok(registry.view(&dir, &state))
++        Ok(registry.view(home, &dir, &state))
+     })
+ }
+diff --git a/crates/cccc-core/src/extensions/catalog.json b/crates/cccc-core/src/extensions/catalog.json
+index b39e3f4..741b50b 100644
+--- a/crates/cccc-core/src/extensions/catalog.json
++++ b/crates/cccc-core/src/extensions/catalog.json
+@@ -11,5 +11,6 @@
+   {"id":"10-model-ownership","title":"手动选模保护与审批","version":"1.0.0","api":1,"core":"0.4","requires":["01-live-models"]},
+   {"id":"11-project-board","title":"任务板 · 交接员与会话管理","version":"1.3.0","api":1,"core":"0.4","requires":[]},
+   {"id":"search-mcp","title":"Keenable 搜索服务","version":"1.0.0","api":1,"core":"0.4","requires":[]},
+-  {"id":"quota-rules","title":"额度排序与告警规则","api":1,"version":"1.0.0","core":"0.4","requires":["02-member-insights"],"quota":{"low":15,"warn":35,"order":["5h","weekly"]}}
++  {"id":"quota-rules","title":"额度排序与告警规则","version":"1.0.0","api":1,"core":"0.4","requires":["02-member-insights"],"quota":{"low":15,"warn":35,"order":["5h","weekly"]}},
++  {"id":"member-numbering","title":"成员序号自动排号","version":"1.0.0","api":1,"core":"0.4","requires":[]}
+ ]
+diff --git a/crates/cccc-core/src/extensions/setup.rs b/crates/cccc-core/src/extensions/setup.rs
+index b55144e..b4bfb33 100644
+--- a/crates/cccc-core/src/extensions/setup.rs
++++ b/crates/cccc-core/src/extensions/setup.rs
+@@ -55,9 +55,76 @@ pub(super) fn configure(home: &HomeLayout, dir: &Path, body: &Value) -> io::Resu
+                     _ => return Err(invalid("不支持的思考强度")),
+                 }
+             }
++            if let Some(review) = body.get("review_model").and_then(Value::as_str) {
++                let trimmed = review.trim();
++                if trimmed.is_empty() {
++                    policy["review_model"] = Value::Null;
++                } else if trimmed.len() <= 256 && !trimmed.chars().any(char::is_control) {
++                    policy["review_model"] = json!(trimmed);
++                } else {
++                    return Err(invalid("核心审计临时模型 ID 无效"));
++                }
++            }
+             fs::write_json(&target, &policy)
+         }
++        Some("team_delete") => {
++            let group = GroupStore::new(home.clone())?.load(body["group"].as_str().unwrap_or_default())?;
++            let actor = actors::find(&group, body["actor"].as_str().unwrap_or_default())
++                .ok_or_else(|| invalid("组内没有该成员"))?;
++            let binding = actor_binding(&group, actor);
++            let root = home.root().join("state/team-effort");
++            for suffix in ["json", "choice.json", "history.json"] {
++                let path = root.join(format!("{binding}.{suffix}"));
++                if let Err(err) = std::fs::remove_file(&path)
++                    && err.kind() != io::ErrorKind::NotFound
++                {
++                    return Err(err);
++                }
++            }
++            Ok(())
++        }
+         Some("finish") => Ok(()),
+         _ => Err(invalid("未知初始化步骤")),
+     }
+ }
++
++pub(super) fn list_team_policies(home: &HomeLayout) -> Vec<Value> {
++    let Ok(store) = GroupStore::new(home.clone()) else {
++        return Vec::new();
++    };
++    let Ok(metas) = store.list() else {
++        return Vec::new();
++    };
++    let root = home.root().join("state/team-effort");
++    let mut rows = Vec::new();
++    for meta in metas {
++        let Ok(group) = store.load(&meta.group_id) else {
++            continue;
++        };
++        for actor in &group.actors {
++            if actor.internal_kind.is_some() || !actor.external_session_id.is_empty() {
++                continue;
++            }
++            let binding = actor_binding(&group, actor);
++            let target = root.join(format!("{binding}.json"));
++            let Ok(policy) = fs::read_json::<Value>(&target) else {
++                continue;
++            };
++            if policy["binding"].as_str() != Some(binding.as_str()) {
++                continue;
++            }
++            rows.push(json!({
++                "group": group.group_id,
++                "group_title": group.title,
++                "actor": actor.id,
++                "actor_title": actor.title,
++                "leader": policy["leader"],
++                "model": policy["model"],
++                "effort": policy["effort"],
++                "review_model": policy["review_model"],
++                "duty": policy["duty"],
++            }));
++        }
++    }
++    rows
++}
+diff --git a/crates/cccc-core/src/extensions/tests.rs b/crates/cccc-core/src/extensions/tests.rs
+index cf12f68..bb80d5f 100644
+--- a/crates/cccc-core/src/extensions/tests.rs
++++ b/crates/cccc-core/src/extensions/tests.rs
+@@ -40,7 +40,10 @@ fn plugin_install_update_isolation_and_restore() {
+     let broken = read(&home, true).unwrap();
+     assert!(broken["problems"]["user-review"].is_string());
+     assert_eq!(broken["runtime"]["replies"], json!([]));
+-    assert_eq!(broken["runtime"]["enabled"].as_array().unwrap().len(), catalog().len());
++    assert_eq!(
++        broken["runtime"]["enabled"].as_array().unwrap().len(),
++        catalog().len() - Selection::default().disabled.len()
++    );
+     change(&home, json!({"revision":2,"action":"uninstall","id":"user-review"})).unwrap();
+     let restored = change(&home, json!({"revision":3,"action":"import",
+         "installed":view["installed"], "disabled":view["disabled"]})).unwrap();
+@@ -98,4 +101,61 @@ fn local_configuration_and_upgrade_contract() {
+     assert!(read(&home,false).unwrap()["quota"].is_null());
+     assert!(enabled_in(&home,"07-codex-chat-permissions"));
+     assert!(enabled_in(&home,"10-model-ownership"));
++    assert!(!enabled_in(&home,"member-numbering"));
++    change(&home, json!({"revision":2,"action":"enable","id":"member-numbering"})).unwrap();
++    assert!(enabled_in(&home,"member-numbering"));
++}
++
++#[test]
++fn team_setup_configures_review_model_lists_and_deletes_policies() {
++    use cccc_contracts::{Actor, ActorRole};
++    let temp = tempfile::tempdir().unwrap();
++    let home = HomeLayout::from_path(temp.path()).unwrap();
++    home.initialize().unwrap();
++    let store = crate::GroupStore::new(home.clone()).unwrap();
++    let mut group = store.create("Team", "").unwrap();
++    let mut lead = Actor::new("lead");
++    lead.role = Some(ActorRole::Foreman);
++    let worker = Actor::new("reviewer");
++    crate::actors::add(&mut group, lead).unwrap();
++    crate::actors::add(&mut group, worker).unwrap();
++    store.save(&group).unwrap();
++
++    let saved = change(&home, json!({
++        "revision": 0,
++        "action": "setup",
++        "kind": "team",
++        "group": group.group_id,
++        "actor": "reviewer",
++        "model": "magpie/default-reviewer",
++        "effort": "high",
++        "review_model": "magpie/strong-audit",
++        "duty": "Independent code review"
++    })).unwrap();
++    let policies = saved["team_policies"].as_array().unwrap();
++    assert_eq!(policies.len(), 1);
++    assert_eq!(policies[0]["actor"], "reviewer");
++    assert_eq!(policies[0]["model"], "magpie/default-reviewer");
++    assert_eq!(policies[0]["review_model"], "magpie/strong-audit");
++
++    let cleared = change(&home, json!({
++        "revision": 1,
++        "action": "setup",
++        "kind": "team",
++        "group": group.group_id,
++        "actor": "reviewer",
++        "model": "magpie/default-reviewer",
++        "review_model": "",
++        "duty": "Independent code review"
++    })).unwrap();
++    assert!(cleared["team_policies"][0]["review_model"].is_null());
++
++    let deleted = change(&home, json!({
++        "revision": 2,
++        "action": "setup",
++        "kind": "team_delete",
++        "group": group.group_id,
++        "actor": "reviewer"
++    })).unwrap();
++    assert!(deleted["team_policies"].as_array().unwrap().is_empty());
+ }
+diff --git a/crates/cccc-daemon/src/lib.rs b/crates/cccc-daemon/src/lib.rs
+index 22c0620..67ce5fa 100644
+--- a/crates/cccc-daemon/src/lib.rs
++++ b/crates/cccc-daemon/src/lib.rs
+@@ -48,13 +48,19 @@ pub fn live_web_binding(home: &cccc_core::HomeLayout) -> Option<(String, u16)> {
+         .map(|binding| (binding.host, binding.port))
+ }
+ 
+-/// The local Magpie gateway's model catalog for global (Chet / Voice) Runtime settings.
+-/// Returns only the same display-safe model fields as the member model picker.
++/// The local Magpie gateway's model catalog for global (Chet / Voice) Runtime settings
++/// and unified team model configuration. Returns only display-safe model fields.
+ pub async fn magpie_model_catalog() -> std::io::Result<serde_json::Value> {
+     let models = crate::ops::magpie::models(None, None).await?;
+     serde_json::to_value(models).map_err(std::io::Error::other)
+ }
+ 
++/// Active loopback Magpie gateway base URL (defaults to http://127.0.0.1:3425,
++/// overridable via MAGPIE_URL or MAGPIE_PORT).
++pub fn magpie_gateway_url() -> String {
++    crate::ops::magpie::gateway_url()
++}
++
+ pub use crate::ops::web_bearer;
+ 
+ /// Opt-in, compatibility-pinned Codex Realtime Voice building blocks.
+diff --git a/crates/cccc-daemon/src/ops/actor_listing.rs b/crates/cccc-daemon/src/ops/actor_listing.rs
+index 0311ec5..f37ad55 100644
+--- a/crates/cccc-daemon/src/ops/actor_listing.rs
++++ b/crates/cccc-daemon/src/ops/actor_listing.rs
+@@ -35,17 +35,30 @@ fn list_snapshot(
+     } else {
+         BTreeMap::new()
+     };
++    let auto_number = cccc_core::extensions::enabled_in(home, "member-numbering");
++    let mut member_number: usize = 0;
+     group
+         .actors
+         .iter()
+         .filter(|actor| include_internal || actor.internal_kind.is_none())
+         .cloned()
+         .map(|mut actor| -> Result<Value, OpError> {
++            let ordinal = if auto_number && actor.internal_kind.is_none() {
++                member_number += 1;
++                Some(member_number)
++            } else {
++                None
++            };
+             actor.normalize_runtime_constraints();
+             actor.role = actors::effective_role(group, &actor.id);
+             let status = actor_runtime_status::resolve(home, group, &actor);
+             let mut value = super::actor_runtime::actor_response(home, &group.group_id, &actor);
+             if let Some(object) = value.as_object_mut() {
++                if let Some(index) = ordinal {
++                    let base = strip_number_prefix(&actor.title);
++                    let display = if base.is_empty() { actor.id.as_str() } else { base };
++                    object.insert("title".into(), Value::String(format!("{index}号 · {display}")));
++                }
+                 if let Some(label) = super::local_headless::saved_model_label(home, group, &actor) {
+                     object.insert("model_label".into(), Value::String(label));
+                 }
+@@ -206,6 +219,25 @@ fn web_model_queue_fields(
+     .map_err(OpError::io)
+ }
+ 
++fn strip_number_prefix(mut title: &str) -> &str {
++    loop {
++        let trimmed = title.trim_start();
++        let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
++        if digits == 0 {
++            return trimmed;
++        }
++        let rest = trimmed[digits..].trim_start();
++        let Some(after_hao) = rest.strip_prefix('号') else {
++            return trimmed;
++        };
++        let after_hao = after_hao.trim_start();
++        let Some(after_dot) = after_hao.strip_prefix('·') else {
++            return trimmed;
++        };
++        title = after_dot.trim_start();
++    }
++}
++
+ fn bool_arg(request: &DaemonRequest, name: &str) -> bool {
+     request.args.get(name).is_some_and(|value| match value {
+         Value::Bool(value) => *value,
+@@ -255,6 +287,53 @@ fn rows_select_the_receipt_of_the_listed_snapshot() {
+     assert_eq!(rows[0]["runtime_session_resume_eligible"], false);
+ }
+ 
++#[cfg(test)]
++#[test]
++fn member_numbering_extension_formats_non_destructively_and_deduplicates_prefixes() {
++    let temp = tempfile::tempdir().expect("fixture directory");
++    let home = HomeLayout::from_path(temp.path().join("cccc")).expect("fixture home");
++    home.initialize().expect("initialize fixture home");
++    let store = GroupStore::new(home.clone()).expect("fixture store");
++    let mut group = store.create("Numbering", "").expect("fixture group");
++    let mut first = Actor::new("lead");
++    first.title = "9号 · Foreman".into();
++    let mut second = Actor::new("dev");
++    second.title = "1号 · 2号 · Builder".into();
++    let third = Actor::new("helper");
++    group.actors.extend([first, second, third]);
++    store.save(&group).expect("save actors");
++
++    let request = DaemonRequest {
++        v: 1,
++        op: "actor_list".into(),
++        args: Map::new(),
++    };
++    // Disabled by default: titles stay untouched.
++    let before = list(&home, &group, &request).expect("list before enable");
++    assert_eq!(before[0]["title"], "9号 · Foreman");
++    assert_eq!(before[2]["title"], "");
++
++    cccc_core::extensions::change(
++        &home,
++        json!({"revision": 0, "action": "enable", "id": "member-numbering"}),
++    )
++    .expect("enable member-numbering");
++
++    let numbered = list(&home, &group, &request).expect("list after enable");
++    assert_eq!(numbered[0]["title"], "1号 · Foreman");
++    assert_eq!(numbered[1]["title"], "2号 · Builder");
++    assert_eq!(numbered[2]["title"], "3号 · helper");
++
++    // Stored group.yaml remains unmodified so disabling restores original titles cleanly.
++    cccc_core::extensions::change(
++        &home,
++        json!({"revision": 1, "action": "disable", "id": "member-numbering"}),
++    )
++    .expect("disable member-numbering");
++    let after = list(&home, &group, &request).expect("list after disable");
++    assert_eq!(after[0]["title"], "9号 · Foreman");
++}
++
+ #[cfg(all(test, unix))]
+ mod tests {
+     use super::*;
+diff --git a/crates/cccc-daemon/src/ops/keeper_route/reuse.rs b/crates/cccc-daemon/src/ops/keeper_route/reuse.rs
+index 15fd0e5..e8a29c4 100644
+--- a/crates/cccc-daemon/src/ops/keeper_route/reuse.rs
++++ b/crates/cccc-daemon/src/ops/keeper_route/reuse.rs
+@@ -103,7 +103,18 @@ struct Score {
+     at: i64,
+ }
+ 
++fn configured_context_cap() -> Option<u64> {
++    std::env::var("CCCC_CONTEXT_CAP_TOKENS")
++        .ok()
++        .and_then(|v| v.trim().parse::<u64>().ok())
++        .filter(|&n| n > 0)
++}
++
+ fn score(sample: &Value, model: &str, now: i64) -> Option<Score> {
++    score_with_cap(sample, model, now, configured_context_cap())
++}
++
++fn score_with_cap(sample: &Value, model: &str, now: i64, custom_cap: Option<u64>) -> Option<Score> {
+     if model.is_empty() || sample["model"].as_str()? != model {
+         return None;
+     }
+@@ -115,11 +126,12 @@ fn score(sample: &Value, model: &str, now: i64) -> Option<Score> {
+     }
+     let input = sample["input_tokens"].as_u64()?;
+     let window = sample["window"].as_u64().unwrap_or(u64::MAX);
+-    // Leave headroom for the next user message, tools and output. The existing
+-    // gateway guard remains authoritative after the provider formats the input.
++    // Leave 10% headroom for the next user message, tools and output, plus an
++    // optional global cap (CCCC_CONTEXT_CAP_TOKENS) when an upstream relay
++    // enforces a tighter limit than the advertised window.
+     if input == 0
+         || input >= window - window / 10
+-        || (model.starts_with("gpt/") && input >= 240_000)
++        || custom_cap.is_some_and(|cap| input >= cap)
+     {
+         return None;
+     }
+@@ -343,12 +355,13 @@ mod tests {
+             json!({"model":"gpt/test","window":272000,"at":now.to_rfc3339(),
+             "input_tokens":size,"recent_hit_rate":rate,"cache_read_tokens":1000,"cache_read_factor":0.05})
+         };
+-        let weight = |size, rate| score(&stats(size, rate), "gpt/test", now.timestamp()).unwrap();
++        let weight = |size, rate| score_with_cap(&stats(size, rate), "gpt/test", now.timestamp(), None).unwrap();
+         assert!(compare(weight(9000, 0.95), weight(9000, 0.60)).is_lt());
+         assert!(compare(weight(9000, 0.8), weight(230000, 0.99)).is_lt());
+-        assert!(score(&stats(240000, 0.99), "gpt/test", now.timestamp()).is_none());
+-        assert!(score(&stats(2000, 0.30), "gpt/test", now.timestamp()).is_none());
+-        assert!(score(&stats(2000, 0.95), "elsewhere", now.timestamp()).is_none());
+-        assert!(score(&stats(2000, 0.95), "gpt/test", now.timestamp() + 3601).is_none());
++        assert!(score_with_cap(&stats(245000, 0.99), "gpt/test", now.timestamp(), None).is_none());
++        assert!(score_with_cap(&stats(240000, 0.99), "gpt/test", now.timestamp(), Some(240000)).is_none());
++        assert!(score_with_cap(&stats(2000, 0.30), "gpt/test", now.timestamp(), None).is_none());
++        assert!(score_with_cap(&stats(2000, 0.95), "elsewhere", now.timestamp(), None).is_none());
++        assert!(score_with_cap(&stats(2000, 0.95), "gpt/test", now.timestamp() + 3601, None).is_none());
+     }
+ }
+diff --git a/crates/cccc-daemon/src/ops/local_headless/team_assignment.rs b/crates/cccc-daemon/src/ops/local_headless/team_assignment.rs
+index bfd15db..4455739 100644
+--- a/crates/cccc-daemon/src/ops/local_headless/team_assignment.rs
++++ b/crates/cccc-daemon/src/ops/local_headless/team_assignment.rs
+@@ -57,7 +57,7 @@ impl Policy {
+ 
+     pub fn instructions(&self) -> String {
+         let role = if self.leader() {
+-            "按任务难度给单个成员派工，用 cccc_message_send 或 cccc_message_reply，mode=send，to 只给一人。每个新任务分配唯一的短英文 effort_task 编号，后续沿用。task_effort 可选 low（常规批量、简单测试）、medium（局部）、high（核心开发与审计）、xhigh（复杂跨模块）、max（重大疑难）。核心审计交 reviewer，task_effort=critical_review。若确需切回用户上次选模前的原模型，请在直接派工中说明原因并加 task_effort=restore_model。换模型由用户决定，申请被拒绝或等待 60 秒未获同意时沿用用户选的模型继续工作。严禁自行修改用户选模或通过其他工具绕开确认。先约定验收标准。测试确实失败、审计驳回、成员报告 blocked 时，先核对证据，再在原任务上以 task_effort=retry 指出原因和修复方向，系统会按该成员实际档位自动升一级。连续两次返工仍不通过或已到顶时亲自裁决、调整方案或换人，不要循环派工。不得自动重放有副作用的操作。权限、取消、限流、网络及服务故障单独处理。"
++            "按任务难度给单个成员派工，用 cccc_message_send 或 cccc_message_reply，mode=send，to 只给一人。每个新任务分配唯一的短英文 effort_task 编号，后续沿用。task_effort 可选 low（常规批量、简单测试）、medium（局部）、high（核心开发与审计）、xhigh（复杂跨模块）、max（重大疑难）。需要高规格核心审计时，给已配置 review_model 的审计成员派工并指定 task_effort=critical_review。若确需切回用户上次选模前的原模型，请在直接派工中说明原因并加 task_effort=restore_model。换模型由用户决定，申请被拒绝或等待 60 秒未获同意时沿用用户选的模型继续工作。严禁自行修改用户选模或通过其他工具绕开确认。先约定验收标准。测试确实失败、审计驳回、成员报告 blocked 时，先核对证据，再在原任务上以 task_effort=retry 指出原因和修复方向，系统会按该成员实际档位自动升一级。连续两次返工仍不通过或已到顶时亲自裁决、调整方案或换人，不要循环派工。不得自动重放有副作用的操作。权限、取消、限流、网络及服务故障单独处理。"
+         } else {
+             "接到总工程师派工后，按验收标准核实。用 cccc_message_reply 回复原派工，mode=send，简报结论、改动、验证与风险。若确实验证不通过或思路受阻，回复时加 task_effort=blocked 并说明证据，请总工程师决定返工。权限、用户取消、网络、限流和服务异常不标为 blocked。"
+         };
+diff --git a/crates/cccc-daemon/src/ops/magpie.rs b/crates/cccc-daemon/src/ops/magpie.rs
+index efff1ec..442f75b 100644
+--- a/crates/cccc-daemon/src/ops/magpie.rs
++++ b/crates/cccc-daemon/src/ops/magpie.rs
+@@ -19,18 +19,60 @@ use tokio::sync::RwLock;
+ 
+ pub(super) mod usage;
+ 
+-const BASE: &str = "http://127.0.0.1:3425";
++const DEFAULT_PORT: u16 = 3425;
+ const DEFAULT: &str = "@agent-default";
+ 
++fn parse_loopback_gateway(raw: &str) -> Option<(String, u16)> {
++    let trimmed = raw.trim().trim_end_matches('/');
++    let rest = trimmed.strip_prefix("http://")?;
++    if rest.contains(['/', '?', '#', '@']) {
++        return None;
++    }
++    let (host, port_str) = if let Some(after) = rest.strip_prefix("[::1]:") {
++        ("[::1]", after)
++    } else if let Some(after) = rest.strip_prefix("127.0.0.1:") {
++        ("127.0.0.1", after)
++    } else if let Some(after) = rest.strip_prefix("localhost:") {
++        ("localhost", after)
++    } else {
++        return None;
++    };
++    let port: u16 = port_str.parse().ok()?;
++    (port > 0).then(|| (format!("http://{host}:{port}"), port))
++}
++
++fn gateway_config() -> (String, u16) {
++    if let Ok(raw) = std::env::var("MAGPIE_URL")
++        && let Some(parsed) = parse_loopback_gateway(&raw)
++    {
++        return parsed;
++    }
++    if let Ok(raw) = std::env::var("MAGPIE_PORT")
++        && let Ok(port) = raw.trim().parse::<u16>()
++        && port > 0
++    {
++        return (format!("http://127.0.0.1:{port}"), port);
++    }
++    (format!("http://127.0.0.1:{DEFAULT_PORT}"), DEFAULT_PORT)
++}
++
++pub(crate) fn gateway_url() -> String {
++    gateway_config().0
++}
++
+ pub(crate) fn endpoint(value: &str) -> bool {
+     suffix(value).is_some()
+ }
+ 
+ fn suffix(value: &str) -> Option<&str> {
++    let (_, port) = gateway_config();
++    let v4 = format!("http://127.0.0.1:{port}");
++    let local = format!("http://localhost:{port}");
++    let v6 = format!("http://[::1]:{port}");
+     let path = value
+-        .strip_prefix(BASE)
+-        .or_else(|| value.strip_prefix("http://localhost:3425"))
+-        .or_else(|| value.strip_prefix("http://[::1]:3425"))?;
++        .strip_prefix(&v4)
++        .or_else(|| value.strip_prefix(&local))
++        .or_else(|| value.strip_prefix(&v6))?;
+     matches!(
+         path.trim_end_matches('/'),
+         "" | "/v1" | "/anthropic" | "/anthropic/v1" | "/openai" | "/openai/v1"
+@@ -155,8 +197,9 @@ pub(crate) fn validate(models: &[Model], selected: Option<&str>, effort: Option<
+ 
+ pub(crate) async fn models(selected: Option<&str>, effort: Option<&str>) -> io::Result<Vec<Model>> {
+     let failed = |_| io::Error::other("无法读取本机 Magpie 的模型目录，请检查网关后刷新");
++    let base = gateway_url();
+     let body = client()?
+-        .get(format!("{BASE}/v1/models"))
++        .get(format!("{base}/v1/models"))
+         .timeout(Duration::from_secs(5))
+         .send()
+         .await
+@@ -175,7 +218,7 @@ pub(crate) async fn models(selected: Option<&str>, effort: Option<&str>) -> io::
+ }
+ 
+ pub(crate) fn catalog(models: &[Model], current: &str, mode: &str, effort: Option<&str>) -> Value {
+-    json!({"source":"Magpie","mode":mode,"endpoint":BASE,"current":current,"effort":effort,"models":models})
++    json!({"source":"Magpie","mode":mode,"endpoint":gateway_url(),"current":current,"effort":effort,"models":models})
+ }
+ 
+ #[derive(Default)]
+@@ -309,7 +352,8 @@ pub(crate) fn prepare(
+                 env.get(&format!("{prefix}_MODEL")).cloned()
+             })
+         });
+-    let (base, handle) = start(BASE, default)?;
++    let base_origin = gateway_url();
++    let (base, handle) = start(&base_origin, default)?;
+     for key in keys {
+         if let Some(value) = env.get_mut(&key)
+             && let Some(path) = suffix(value)
+@@ -554,6 +598,17 @@ mod tests {
+     #[test]
+     fn local_only() {
+         assert!(endpoint("http://127.0.0.1:3425/v1"));
++        assert_eq!(
++            parse_loopback_gateway("http://127.0.0.1:4000/"),
++            Some(("http://127.0.0.1:4000".into(), 4000))
++        );
++        assert_eq!(
++            parse_loopback_gateway("http://localhost:3425"),
++            Some(("http://localhost:3425".into(), 3425))
++        );
++        assert!(parse_loopback_gateway("http://example.org:3425").is_none());
++        assert!(parse_loopback_gateway("http://127.0.0.1:3425/admin").is_none());
++        assert!(parse_loopback_gateway("https://127.0.0.1:3425").is_none());
+         for url in [
+             "http://localhost:34250/v1",
+             "http://localhost:3425.example.org/v1",
+diff --git a/crates/cccc-daemon/src/ops/magpie/usage.rs b/crates/cccc-daemon/src/ops/magpie/usage.rs
+index 11ec419..6349fcc 100644
+--- a/crates/cccc-daemon/src/ops/magpie/usage.rs
++++ b/crates/cccc-daemon/src/ops/magpie/usage.rs
+@@ -163,12 +163,17 @@ fn model_stats(model: &str) -> Option<(Option<u64>, Option<f64>)> {
+ 
+ pub(in crate::ops) fn latest(session: &str) -> Option<Value> {
+     static LOG: LazyLock<Mutex<UsageLog>> = LazyLock::new(Default::default);
+-    let config = std::env::var_os("XDG_CONFIG_HOME")
++    let magpie_dir = std::env::var_os("MAGPIE_CONFIG_DIR")
+         .filter(|s| !s.is_empty())
+         .map(std::path::PathBuf::from)
+-        .or_else(|| std::env::home_dir().map(|p| p.join(".config")))?;
++        .or_else(|| {
++            std::env::var_os("XDG_CONFIG_HOME")
++                .filter(|s| !s.is_empty())
++                .map(|p| std::path::PathBuf::from(p).join("magpie"))
++        })
++        .or_else(|| std::env::home_dir().map(|p| p.join(".config/magpie")))?;
+     let mut log = LOG.lock().ok()?;
+-    log.update(&config.join("magpie/usage.jsonl")).ok()?;
++    log.update(&magpie_dir.join("usage.jsonl")).ok()?;
+     let mut sample = log.rows.get(session)?.1.clone();
+     drop(log);
+     let (window, factor) = sample["model"]
+diff --git a/crates/cccc-web/src/routes/antigravity_usage.rs b/crates/cccc-web/src/routes/antigravity_usage.rs
+index d243138..aa7e31f 100644
+--- a/crates/cccc-web/src/routes/antigravity_usage.rs
++++ b/crates/cccc-web/src/routes/antigravity_usage.rs
+@@ -221,6 +221,12 @@ fn resolve_agy_executable(
+     command: &[String],
+     actor_env: &BTreeMap<String, String>,
+ ) -> Option<PathBuf> {
++    if let Some(configured) = std::env::var_os("AGY_EXE").filter(|v| !v.is_empty()) {
++        let candidate = PathBuf::from(configured);
++        if is_agy_binary_name(&candidate) && candidate.is_file() {
++            return Some(candidate);
++        }
++    }
+     if let Some(first) = command.first().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+         let candidate = PathBuf::from(first);
+         if is_agy_binary_name(&candidate) && candidate.is_file() {
+@@ -551,7 +557,7 @@ mod tests {
+     #[test]
+     fn validates_agy_binary_name_strictly() {
+         assert!(is_agy_binary_name(FsPath::new("agy")));
+-        assert!(is_agy_binary_name(FsPath::new(r"E:\CCCC\agy.exe")));
++        assert!(is_agy_binary_name(FsPath::new(r"C:\tools\agy.exe")));
+         assert!(!is_agy_binary_name(FsPath::new("powershell.exe")));
+         assert!(!is_agy_binary_name(FsPath::new("magpie.exe")));
+     }
+diff --git a/crates/cccc-web/src/routes/magpie_models.rs b/crates/cccc-web/src/routes/magpie_models.rs
+index 2717275..6869f09 100644
+--- a/crates/cccc-web/src/routes/magpie_models.rs
++++ b/crates/cccc-web/src/routes/magpie_models.rs
+@@ -9,13 +9,24 @@ pub fn routes() -> Router<AppState> {
+ }
+ 
+ async fn catalog(axum::extract::State(state): axum::extract::State<AppState>) -> ApiResult {
+-    if !cccc_core::extensions::enabled_in(&state.home, "08-magpie-global") {
+-        return Err(ApiError::not_found("全局模型目录已停用"));
++    let enabled = [
++        "01-live-models",
++        "03-magpie-catalog",
++        "08-magpie-global",
++        "09-team-effort",
++    ]
++    .iter()
++    .any(|id| cccc_core::extensions::enabled_in(&state.home, id));
++    if !enabled {
++        return Err(ApiError::not_found("Magpie 模型目录已停用"));
+     }
+     match cccc_daemon::magpie_model_catalog().await {
+         Ok(models) => Ok(Json(serde_json::json!({
+             "ok": true,
+-            "result": {"models": models}
++            "result": {
++                "endpoint": cccc_daemon::magpie_gateway_url(),
++                "models": models
++            }
+         }))),
+         Err(error) => Err(ApiError::unavailable(
+             "magpie_catalog_unavailable",
+diff --git a/web/src/components/modals/settings/ExtensionCenter.test.tsx b/web/src/components/modals/settings/ExtensionCenter.test.tsx
+index 2b8bd5f..6b0ac29 100644
+--- a/web/src/components/modals/settings/ExtensionCenter.test.tsx
++++ b/web/src/components/modals/settings/ExtensionCenter.test.tsx
+@@ -54,3 +54,67 @@ it("loads the extension center and immediately publishes the committed switch st
+     await act(async () => root.unmount());
+   }
+ });
++
++it("unifies team model and review_model selection on the Magpie gateway catalog and lists saved policies", async () => {
++  request.mockClear();
++  const plugin = { id: "01-live-models", title: "成员模型切换", requires: [], version: "1.0.0" };
++  const policy = {
++    group: "g_team",
++    group_title: "Demo Team",
++    actor: "reviewer",
++    actor_title: "Reviewer",
++    model: "relay/fast",
++    effort: "high",
++    review_model: "relay/deep",
++    duty: "Code review",
++  };
++  const center = {
++    catalog: [plugin],
++    installed: [plugin],
++    disabled: [],
++    problems: {},
++    setup: false,
++    search_ready: false,
++    team_policies: [policy],
++    runtime: { revision: 1, enabled: [plugin.id], replies: [] },
++  };
++  request
++    .mockResolvedValueOnce({ ok: true, result: center })
++    .mockResolvedValueOnce({
++      ok: true,
++      result: {
++        endpoint: "http://127.0.0.1:3425",
++        models: [
++          { id: "relay/fast", name: "Fast", provider_name: "Magpie", efforts: ["low", "high"] },
++          { id: "relay/deep", name: "Deep", provider_name: "Magpie", efforts: ["high", "max"] },
++        ],
++      },
++    })
++    .mockResolvedValueOnce({ ok: true, result: { ...center, team_policies: [], runtime: { ...center.runtime, revision: 2 } } });
++  const prevConfirm = window.confirm;
++  window.confirm = vi.fn(() => true);
++  const host = document.createElement("div");
++  const root = createRoot(host);
++  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
++  try {
++    await act(async () => root.render(<ExtensionCenter groupId="g_team" />));
++    expect(host.textContent).toContain("已配置的成员分工（1）");
++    expect(host.textContent).toContain("审计临时模型 relay/deep");
++    expect(host.querySelector('select[aria-label="从 Magpie 选择成员模型"]')).not.toBeNull();
++    expect(host.querySelector('select[aria-label="从 Magpie 选择核心审计临时模型"]')).not.toBeNull();
++    const removeBtn = Array.from(host.querySelectorAll("button")).find(btn => btn.textContent === "移除");
++    expect(removeBtn).toBeDefined();
++    await act(async () => removeBtn?.click());
++    expect(JSON.parse(request.mock.calls[2][1].body)).toEqual({
++      action: "setup",
++      kind: "team_delete",
++      group: "g_team",
++      actor: "reviewer",
++      revision: 1,
++    });
++  } finally {
++    window.confirm = prevConfirm;
++    await act(async () => root.unmount());
++    request.mockClear();
++  }
++});
+diff --git a/web/src/components/modals/settings/ExtensionCenter.tsx b/web/src/components/modals/settings/ExtensionCenter.tsx
+index 53dbe1e..ff93bf9 100644
+--- a/web/src/components/modals/settings/ExtensionCenter.tsx
++++ b/web/src/components/modals/settings/ExtensionCenter.tsx
+@@ -1,14 +1,23 @@
+ import { useEffect, useRef, useState, type ReactNode } from "react";
+ import { Download, PackagePlus, RefreshCw, Settings2, Trash2 } from "lucide-react";
+ import { apiJson } from "../../../services/api/base";
+-import { manageExtensions, type Center, type Plugin } from "../../../stores/extensions";
++import { manageExtensions, type Center, type Plugin, type TeamPolicy } from "../../../stores/extensions";
+ import { inputClass } from "./types";
+ 
+ const button = "inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg border border-[var(--glass-border-subtle)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--glass-tab-bg-hover)] disabled:opacity-50";
+ const muted = "text-xs leading-5 text-[var(--color-text-muted)]";
++const defaultEfforts = ["low", "medium", "high", "xhigh", "max"];
++
++type MagpieModel = {
++  id: string;
++  name?: string;
++  provider?: string;
++  provider_name?: string;
++  efforts?: string[];
++};
+ 
+ const familyTitles: Record<string, string> = {
+-  "01-live-models": "模型与思考强度",
++  "01-live-models": "模型与思考强度（Magpie 网关统一管理）",
+   "02-member-insights": "成员用量与额度",
+   "04-group-chat-visibility": "消息与权限",
+ };
+@@ -33,6 +42,11 @@ function download(filename: string, value: unknown) {
+   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+ }
+ 
++function modelLabel(item: MagpieModel) {
++  const route = item.provider_name || item.provider || "magpie";
++  return (item.name || item.id) + " · " + route + " (" + item.id + ")";
++}
++
+ export default function ExtensionCenter({ groupId }: { groupId?: string }) {
+   const [data, setData] = useState<Center>();
+   const [busy, setBusy] = useState(false);
+@@ -40,8 +54,20 @@ export default function ExtensionCenter({ groupId }: { groupId?: string }) {
+   const [notice, setNotice] = useState("");
+   const [setup, setSetup] = useState(false);
+   const [magpie, setMagpie] = useState("");
++  const [magpieEndpoint, setMagpieEndpoint] = useState("");
++  const [magpieModels, setMagpieModels] = useState<MagpieModel[]>([]);
++  const [teamGroup, setTeamGroup] = useState(groupId ?? "");
++  const [teamActor, setTeamActor] = useState("");
++  const [teamModel, setTeamModel] = useState("");
++  const [teamEffort, setTeamEffort] = useState("");
++  const [teamReviewModel, setTeamReviewModel] = useState("");
++  const [teamDuty, setTeamDuty] = useState("");
+   const file = useRef<HTMLInputElement>(null);
+ 
++  useEffect(() => {
++    if (groupId && !teamGroup) setTeamGroup(groupId);
++  }, [groupId, teamGroup]);
++
+   async function run(action?: Record<string, unknown>, success = "") {
+     setBusy(true);
+     setError("");
+@@ -62,6 +88,25 @@ export default function ExtensionCenter({ groupId }: { groupId?: string }) {
+ 
+   useEffect(() => { void run(); }, []);
+ 
++  async function probe() {
++    setMagpie("正在连接 Magpie 网关…");
++    const result = await apiJson<{ endpoint?: string; models: MagpieModel[] }>("/api/v1/magpie/models");
++    if (result.ok) {
++      setMagpieModels(result.result.models ?? []);
++      setMagpieEndpoint(result.result.endpoint ?? "");
++      setMagpie("已连接" + (result.result.endpoint ? " " + result.result.endpoint : "") + "，发现 " + result.result.models.length + " 个模型");
++    } else {
++      setMagpie(result.error.message);
++    }
++  }
++
++  const showSetup = Boolean(data && (setup || !data.setup));
++  useEffect(() => {
++    if (showSetup && magpieModels.length === 0 && !magpie) {
++      void probe();
++    }
++  }, [showSetup]);
++
+   async function importFile(input: File) {
+     if (!data) return;
+     try {
+@@ -79,10 +124,13 @@ export default function ExtensionCenter({ groupId }: { groupId?: string }) {
+     } catch (e) { setError(e instanceof Error ? e.message : "无法读取 JSON"); }
+   }
+ 
+-  async function probe() {
+-    setMagpie("正在检查…");
+-    const result = await apiJson<{ models: unknown[] }>("/api/v1/magpie/models");
+-    setMagpie(result.ok ? "已连接，发现 " + result.result.models.length + " 个模型" : result.error.message);
++  function loadPolicy(policy: TeamPolicy) {
++    setTeamGroup(policy.group);
++    setTeamActor(policy.actor);
++    setTeamModel(policy.model);
++    setTeamEffort(policy.effort ?? "default");
++    setTeamReviewModel(policy.review_model ?? "");
++    setTeamDuty(policy.duty);
+   }
+ 
+   const installed = new Map(data?.installed.map(p => [p.id, p]));
+@@ -101,6 +149,12 @@ export default function ExtensionCenter({ groupId }: { groupId?: string }) {
+     if (parent !== p) families.get(parent)?.push(p);
+   }
+ 
++  const pickedModel = magpieModels.find(item => item.id === teamModel);
++  const effortChoices = pickedModel?.efforts?.length
++    ? pickedModel.efforts.filter(level => defaultEfforts.includes(level))
++    : defaultEfforts;
++  const policies = data?.team_policies ?? [];
++
+   function row(p: Plugin, children: Plugin[] = []): ReactNode {
+     if (!data) return null;
+     const { id } = p;
+@@ -130,6 +184,9 @@ export default function ExtensionCenter({ groupId }: { groupId?: string }) {
+           {id === "02-member-insights" && (
+             <span className={"block font-normal " + muted}>显示当前会话的上下文用量、缓存命中率和最近一次请求体大小。</span>
+           )}
++          {id === "member-numbering" && (
++            <span className={"block font-normal " + muted}>按各组顺序自动显示“1号 · 2号 · …”前缀，跨平台生效，停用后立即恢复原名。</span>
++          )}
+         </div>
+         <div className={muted}>
+           {family && <span>{p.title} v{p.version} · </span>}
+@@ -177,13 +234,16 @@ export default function ExtensionCenter({ groupId }: { groupId?: string }) {
+         <button className={button} onClick={() => download("cccc-profile.json", {
+           format: "cccc-profile-v1", installed: data.installed, disabled: data.disabled,
+         })}><Download size={15} />导出组合</button>
+-        <button className={button} onClick={() => setSetup(!setup)}><Settings2 size={15} />初始化设置</button>
++        <button className={button} onClick={() => setSetup(!setup)}><Settings2 size={15} />Magpie 模型与团队配置</button>
+       </div>
+-      {(setup || !data.setup) && <div className="space-y-4 rounded-xl border border-[var(--glass-border-subtle)] p-4 text-sm">
+-        <h3 className="font-semibold">连接本机服务与团队</h3>
++      {showSetup && <div className="space-y-4 rounded-xl border border-[var(--glass-border-subtle)] p-4 text-sm">
++        <h3 className="font-semibold">Magpie 网关模型与团队分工（统一入口）</h3>
+         <div className="space-y-1.5">
+-          <p>启动 Magpie 本地网关，确认端口为 3425。</p>
+-          <button className={button} onClick={() => void probe()}>检测 Magpie</button> {magpie}
++          <p>所有成员选模、全局 Runtime 选模与智能调档均统一走本机 Magpie 网关（默认 <code>http://127.0.0.1:3425</code>，可用 <code>MAGPIE_URL</code> 覆盖）。</p>
++          <div className="flex flex-wrap items-center gap-2">
++            <button type="button" className={button} onClick={() => void probe()}>检测并同步 Magpie 模型目录</button>
++            <span className={muted}>{magpie || (magpieEndpoint ? "网关 " + magpieEndpoint : "")}</span>
++          </div>
+         </div>
+         {data.runtime.enabled.includes("search-mcp") && <form className="space-y-2" onSubmit={async event => {
+           event.preventDefault();
+@@ -191,30 +251,92 @@ export default function ExtensionCenter({ groupId }: { groupId?: string }) {
+           const key = new FormData(form).get("key");
+           if (await run({ action: "setup", kind: "search", key }, "密钥已保存在本机")) form.reset();
+         }}>
+-          <label>Keenable 搜索密钥<input className={inputClass()} type="password" name="key" required autoComplete="off" placeholder={data.search_ready ? "已保存，输入新值可替换" : "keen_…"} /></label>
+-          <p className={muted}>保存后运行分发包的 Repair-Magpie.cmd 注册搜索，再在 Magpie 授权目标成员。</p>
++          <label>Keenable 搜索密钥（可选）<input className={inputClass()} type="password" name="key" required autoComplete="off" placeholder={data.search_ready ? "已保存，输入新值可替换" : "keen_…"} /></label>
+           <button className={button}>保存密钥</button>
+         </form>}
+         <form className="space-y-2" onSubmit={event => {
+           event.preventDefault();
+-          void run({ ...Object.fromEntries(new FormData(event.currentTarget)), action: "setup", kind: "team" }, "分工已保存，成员下次启动时读取");
++          void run({
++            action: "setup",
++            kind: "team",
++            group: teamGroup,
++            actor: teamActor,
++            model: teamModel,
++            effort: teamEffort,
++            review_model: teamReviewModel,
++            duty: teamDuty,
++          }, "分工已保存，成员下次启动时读取");
+         }}>
+-          <p>团队分工 · 先配置领班，再逐个绑定执行成员</p>
+-          <p className={muted}>使用智能调档时，请选择该模型支持的默认思考强度。</p>
++          <p className="font-medium">团队分工与 Magpie 模型绑定 · 先配置领班，再绑定执行成员</p>
++          <p className={muted}>从 Magpie 网关目录直接选择默认模型与可选的核心审计临时模型（用于 <code>task_effort=critical_review</code>）。网关离线时也可手动填写完整模型 ID。</p>
+           <div className="grid gap-2 sm:grid-cols-2">
+-            <input name="group" required defaultValue={groupId} placeholder="工作组 ID" aria-label="工作组 ID" className={inputClass()} />
+-            <input name="actor" required placeholder="成员 ID" aria-label="成员 ID" className={inputClass()} />
++            <input name="group" required value={teamGroup} onChange={e => setTeamGroup(e.target.value)} placeholder="工作组 ID" aria-label="工作组 ID" className={inputClass()} />
++            <input name="actor" required value={teamActor} onChange={e => setTeamActor(e.target.value)} placeholder="成员 ID" aria-label="成员 ID" className={inputClass()} />
+           </div>
+-          <input name="model" required placeholder="成员当前模型 ID" aria-label="成员当前模型 ID" className={inputClass()} />
+-          <select name="effort" aria-label="默认思考强度" className={inputClass()} defaultValue="">
++          {magpieModels.length > 0 && (
++            <select
++              aria-label="从 Magpie 选择成员模型"
++              className={inputClass()}
++              value={magpieModels.some(item => item.id === teamModel) ? teamModel : ""}
++              onChange={e => {
++                if (e.target.value) setTeamModel(e.target.value);
++              }}
++            >
++              <option value="">从 Magpie 网关目录选择成员默认模型…</option>
++              {magpieModels.map(item => <option key={item.id} value={item.id}>{modelLabel(item)}</option>)}
++            </select>
++          )}
++          <input name="model" required value={teamModel} onChange={e => setTeamModel(e.target.value)} placeholder="成员默认 Magpie 模型 ID（如 provider/model）" aria-label="成员当前模型 ID" className={inputClass()} />
++          <select name="effort" aria-label="默认思考强度" className={inputClass()} value={teamEffort} onChange={e => setTeamEffort(e.target.value)}>
+             <option value="">保留现有思考强度</option>
+             <option value="default">跟随客户端</option>
+-            {["low", "medium", "high", "xhigh", "max"].map(level => <option key={level} value={level}>{level}</option>)}
++            {effortChoices.map(level => <option key={level} value={level}>{level}</option>)}
+           </select>
+-          <textarea name="duty" required maxLength={600} placeholder="成员职责" aria-label="成员职责" className={inputClass()} />
++          {magpieModels.length > 0 && (
++            <select
++              aria-label="从 Magpie 选择核心审计临时模型"
++              className={inputClass()}
++              value={magpieModels.some(item => item.id === teamReviewModel) ? teamReviewModel : ""}
++              onChange={e => setTeamReviewModel(e.target.value)}
++            >
++              <option value="">核心审计临时模型（可选，不启用则留空）</option>
++              {magpieModels.map(item => <option key={item.id} value={item.id}>{modelLabel(item)}</option>)}
++            </select>
++          )}
++          <input name="review_model" value={teamReviewModel} onChange={e => setTeamReviewModel(e.target.value)} placeholder="核心审计临时模型 ID（可选，留空清除）" aria-label="核心审计临时模型 ID" className={inputClass()} />
++          <textarea name="duty" required maxLength={600} value={teamDuty} onChange={e => setTeamDuty(e.target.value)} placeholder="成员职责" aria-label="成员职责" className={inputClass()} />
+           <button className={button}>保存成员分工</button>
+         </form>
+-        <button className={button} onClick={() => void run({ action: "setup", kind: "finish" })}>完成设置，稍后可继续</button>
++        {policies.length > 0 && (
++          <div className="space-y-2 border-t border-[var(--glass-border-subtle)] pt-3">
++            <p className="font-medium">已配置的成员分工（{policies.length}）</p>
++            <ul className="divide-y divide-[var(--glass-border-subtle)] text-xs">
++              {policies.map(policy => (
++                <li key={policy.group + ":" + policy.actor} className="flex flex-wrap items-center justify-between gap-2 py-2">
++                  <div className="min-w-0 flex-1">
++                    <div className="font-medium">
++                      {policy.group_title || policy.group} / {policy.actor_title || policy.actor} ({policy.actor})
++                    </div>
++                    <div className={muted}>
++                      模型 {policy.model}
++                      {policy.effort ? " · 档位 " + policy.effort : ""}
++                      {policy.review_model ? " · 审计临时模型 " + policy.review_model : ""}
++                    </div>
++                  </div>
++                  <div className="flex items-center gap-1.5">
++                    <button type="button" className={button} onClick={() => loadPolicy(policy)}>编辑</button>
++                    <button type="button" className={button} onClick={() => {
++                      if (window.confirm("移除成员 " + policy.actor + " 的分工配置？")) {
++                        void run({ action: "setup", kind: "team_delete", group: policy.group, actor: policy.actor }, "已移除成员分工");
++                      }
++                    }}>移除</button>
++                  </div>
++                </li>
++              ))}
++            </ul>
++          </div>
++        )}
++        <button type="button" className={button} onClick={() => void run({ action: "setup", kind: "finish" })}>完成设置，稍后可继续</button>
+       </div>}
+       {Object.entries(data.problems).filter(([id]) => !entries.has(id)).map(([id, reason]) =>
+         <div key={id} className="text-sm">{id} · {reason} <button className={button} onClick={() => void run({ action: "uninstall", id })}>移除损坏包</button></div>)}
+diff --git a/web/src/stores/extensions.ts b/web/src/stores/extensions.ts
+index d57a4bc..dbc45c0 100644
+--- a/web/src/stores/extensions.ts
++++ b/web/src/stores/extensions.ts
+@@ -23,6 +23,17 @@ export interface Runtime {
+   quota?: QuotaPolicy;
+   replies: { id: string; name: string; text: string }[];
+ }
++export interface TeamPolicy {
++  group: string;
++  group_title?: string;
++  actor: string;
++  actor_title?: string;
++  leader?: string;
++  model: string;
++  effort?: string | null;
++  review_model?: string | null;
++  duty: string;
++}
+ export interface Center {
+   runtime: Runtime;
+   catalog: Plugin[];
+@@ -31,6 +42,7 @@ export interface Center {
+   problems: Record<string, string>;
+   setup: boolean;
+   search_ready: boolean;
++  team_policies?: TeamPolicy[];
+ }
+ 
+ const useRuntime = create<{ snapshot: Runtime | null }>(() => ({ snapshot: null }));

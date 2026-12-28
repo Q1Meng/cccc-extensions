@@ -1,0 +1,19 @@
+{
+  "format": "cccc-profile-v1",
+  "installed": [
+    { "id": "01-live-models", "title": "成员模型切换", "version": "1.0.0", "api": 1, "core": "0.4", "requires": [] },
+    { "id": "02-member-insights", "title": "成员详情与额度卡", "version": "1.1.0", "api": 1, "core": "0.4", "requires": [] },
+    { "id": "03-magpie-catalog", "title": "Magpie 分组与思考强度", "version": "1.0.0", "api": 1, "core": "0.4", "requires": ["01-live-models"] },
+    { "id": "04-group-chat-visibility", "title": "群聊与私聊可见性", "version": "1.0.0", "api": 1, "core": "0.4", "requires": [] },
+    { "id": "05-codex-chat-replies", "title": "Codex 群聊回复", "version": "1.0.0", "api": 1, "core": "0.4", "requires": ["04-group-chat-visibility"] },
+    { "id": "06-private-chat-records", "title": "聊天记录截取与转发", "version": "1.0.0", "api": 1, "core": "0.4", "requires": ["04-group-chat-visibility"] },
+    { "id": "07-codex-chat-permissions", "title": "成员消息权限管理", "version": "1.0.1", "api": 1, "core": "0.4", "requires": ["05-codex-chat-replies"] },
+    { "id": "08-magpie-global", "title": "Magpie 全局选模", "version": "1.0.0", "api": 1, "core": "0.4", "requires": ["03-magpie-catalog"] },
+    { "id": "09-team-effort", "title": "智能任务调档", "version": "1.0.0", "api": 1, "core": "0.4", "requires": ["01-live-models"] },
+    { "id": "10-model-ownership", "title": "手动选模保护与审批", "version": "1.0.0", "api": 1, "core": "0.4", "requires": ["01-live-models"] },
+    { "id": "11-project-board", "title": "任务板 · 交接员与会话管理", "version": "1.3.0", "api": 1, "core": "0.4", "requires": [] },
+    { "id": "quota-rules", "title": "额度排序与告警规则", "version": "1.0.0", "api": 1, "core": "0.4", "requires": ["02-member-insights"], "quota": { "low": 15, "warn": 35, "order": ["5h", "weekly"] } },
+    { "id": "member-numbering", "title": "成员序号自动排号", "version": "1.0.0", "api": 1, "core": "0.4", "requires": [] }
+  ],
+  "disabled": []
+}

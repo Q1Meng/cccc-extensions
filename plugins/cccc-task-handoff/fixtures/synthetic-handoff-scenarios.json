@@ -1,0 +1,215 @@
+{
+  "group_id": "g_alpha",
+  "coordination": {
+    "brief": {
+      "objective": "完成网关灰度发布与可回滚验证",
+      "current_focus": "推进 T101 灰度切换并隔离 T102 计费重构",
+      "constraints": [
+        "仅共享明确允许的群内任务记录，禁止泄露私聊与个人备注"
+      ]
+    }
+  },
+  "tasks": [
+    {
+      "id": "T101",
+      "title": "网关灰度发布与回滚演练",
+      "status": "active",
+      "priority": "high",
+      "assignee": "antigravity",
+      "handoff_to": "builder",
+      "waiting_on": "none",
+      "blocked_by": [],
+      "rev": 3,
+      "updated_at": "2026-12-27T17:10:00Z",
+      "notes": "在不中断现有会话前提下完成 10% 灰度放量并验证一键回滚。",
+      "private_notes": "TASK_PRIV_CANARY_1234",
+      "secrets": {
+        "gateway_token": "TASK_SECRET_CANARY_5678"
+      },
+      "checklist": [
+        { "id": "c1", "status": "done", "text": "完成配置校验与预发回滚演练" },
+        { "id": "c2", "status": "in_progress", "text": "执行灰度流量切换并核对 5xx 告警阈值" },
+        { "id": "c3", "status": "pending", "text": "整理灰度观察报告并提交 reviewer 独立复核" }
+      ]
+    },
+    {
+      "id": "T102",
+      "title": "计费账单导出格式升级",
+      "status": "active",
+      "priority": "medium",
+      "assignee": "workbuddy",
+      "rev": 1,
+      "updated_at": "2026-12-27T17:11:00Z",
+      "notes": "升级 CSV 导出字段与千分位格式（T102_ISOLATION_TOKEN）。",
+      "checklist": [
+        { "id": "c1", "status": "in_progress", "text": "补齐 T102 CSV 导出单测" }
+      ]
+    }
+  ],
+  "agent_states": [
+    {
+      "id": "antigravity",
+      "shareable": true,
+      "hot": {
+        "active_task_id": "T101",
+        "focus": "准备 T101 灰度放量交接",
+        "next_action": "执行灰度流量切换并核对 5xx 告警阈值",
+        "blockers": ["等待峰值窗口确认是否保持 10% 比例"]
+      },
+      "warm": {
+        "what_changed": "预发环境完成一次全量回滚演练",
+        "persona_notes": "PERSONA_CANARY_9911",
+        "user_model": "USER_MODEL_CANARY_3319",
+        "environment_summary": "ENV_CANARY_4408",
+        "private_notes": "PRIVATE_NOTE_CANARY_6612"
+      }
+    },
+    {
+      "id": "reviewer",
+      "hot": {
+        "active_task_id": "T101",
+        "focus": "成员个人备忘（未标记 shareable）",
+        "next_action": "UNMARKED_ACTOR_STATE_CANARY_4490",
+        "blockers": ["UNMARKED_BLOCKER_CANARY_4491"]
+      },
+      "warm": {
+        "what_changed": "UNMARKED_WHAT_CHANGED_CANARY_4492"
+      }
+    },
+    {
+      "id": "workbuddy",
+      "shareable": true,
+      "hot": {
+        "active_task_id": "T102",
+        "focus": "处理 T102 账单导出（T102_STATE_ONLY）",
+        "next_action": "运行 T102 CSV 导出回归测试"
+      },
+      "warm": {
+        "what_changed": "新增 T102 字段映射"
+      }
+    }
+  ],
+  "events": [
+    {
+      "id": "ev_01",
+      "kind": "chat.message",
+      "group_id": "g_alpha",
+      "ts": "2026-12-27T17:01:00Z",
+      "by": "manager",
+      "data": {
+        "visibility": "group",
+        "refs": [{ "kind": "task_ref", "task_id": "T101" }],
+        "text": "决定：先放量 10% 灰度，不直接切 100%，保留 5 分钟自动回滚开关。"
+      }
+    },
+    {
+      "id": "ev_02",
+      "kind": "chat.message",
+      "group_id": "g_alpha",
+      "ts": "2026-12-27T17:02:00Z",
+      "by": "antigravity",
+      "data": {
+        "visibility": "group",
+        "refs": [{ "kind": "task_ref", "task_id": "T101" }],
+        "text": "证据：预发环境 12/12 冒烟用例通过，回滚耗时 1.8s，零错误（测试凭据 Bearer topsecret_jwt_token_99887766 与 sk-live-canarysecret123456 必须脱敏）。"
+      }
+    },
+    {
+      "id": "ev_03",
+      "kind": "chat.message",
+      "group_id": "g_alpha",
+      "ts": "2026-12-27T17:03:00Z",
+      "by": "antigravity",
+      "data": {
+        "visibility": "group",
+        "refs": [{ "kind": "task_ref", "task_id": "T101" }],
+        "text": "未决：需确认晚高峰期间 5xx 告警阈值是否仍按 0.5% 触发。"
+      }
+    },
+    {
+      "id": "ev_04",
+      "kind": "chat.message",
+      "group_id": "g_alpha",
+      "ts": "2026-12-27T17:04:00Z",
+      "by": "antigravity",
+      "data": {
+        "visibility": "group",
+        "refs": [{ "kind": "task_ref", "task_id": "T101" }],
+        "text": "下一步：执行灰度流量切换并核对 5xx 告警阈值"
+      }
+    },
+    {
+      "id": "ev_private_1",
+      "kind": "chat.message",
+      "group_id": "g_alpha",
+      "ts": "2026-12-27T17:05:00Z",
+      "by": "user",
+      "data": {
+        "visibility": "private",
+        "refs": [{ "kind": "task_ref", "task_id": "T101" }],
+        "text": "私聊机密：PRIVATE_CHAT_CANARY_8821 api_key=super_secret_key_42"
+      }
+    },
+    {
+      "id": "ev_legacy_dm",
+      "kind": "chat.message",
+      "group_id": "g_alpha",
+      "ts": "2026-12-27T17:06:00Z",
+      "by": "builder",
+      "data": {
+        "to": ["antigravity"],
+        "refs": [{ "kind": "task_ref", "task_id": "T101" }],
+        "text": "未显式标记共享的私下沟通：LEGACY_DM_CANARY_7742"
+      }
+    },
+    {
+      "id": "ev_unknown_vis_shareable",
+      "kind": "chat.message",
+      "group_id": "g_alpha",
+      "ts": "2026-12-27T17:06:15Z",
+      "by": "builder",
+      "data": {
+        "shareable": true,
+        "refs": [{ "kind": "task_ref", "task_id": "T101" }],
+        "text": "缺 visibility 仅有 shareable=true 必须拒收：UNKNOWN_VIS_SHAREABLE_CANARY_6109"
+      }
+    },
+    {
+      "id": "ev_noshare",
+      "kind": "chat.message",
+      "group_id": "g_alpha",
+      "ts": "2026-12-27T17:06:30Z",
+      "by": "manager",
+      "data": {
+        "visibility": "group",
+        "shareable": false,
+        "refs": [{ "kind": "task_ref", "task_id": "T101" }],
+        "text": "明确禁止写入交接：NO_SHARE_CANARY_5510"
+      }
+    },
+    {
+      "id": "ev_other_task",
+      "kind": "chat.message",
+      "group_id": "g_alpha",
+      "ts": "2026-12-27T17:07:00Z",
+      "by": "workbuddy",
+      "data": {
+        "visibility": "group",
+        "refs": [{ "kind": "task_ref", "task_id": "T102" }],
+        "text": "决定：T102 账单导出改用 UTF-8 BOM（T102_CROSS_TASK_CANARY），注意别和 T101 混淆。"
+      }
+    },
+    {
+      "id": "ev_other_group",
+      "kind": "chat.message",
+      "group_id": "g_beta",
+      "ts": "2026-12-27T17:08:00Z",
+      "by": "manager",
+      "data": {
+        "visibility": "group",
+        "refs": [{ "kind": "task_ref", "task_id": "T101" }],
+        "text": "决定：OTHER_GROUP_CANARY_9001 属于 g_beta 的同名任务 T101。"
+      }
+    }
+  ]
+}

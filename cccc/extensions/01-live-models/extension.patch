@@ -1,0 +1,1723 @@
+diff --git a/crates/cccc-daemon/Cargo.toml b/crates/cccc-daemon/Cargo.toml
+--- a/crates/cccc-daemon/Cargo.toml
++++ b/crates/cccc-daemon/Cargo.toml
+@@ -10,6 +10,7 @@
+ 
+ [dependencies]
+ anyhow.workspace = true
++axum.workspace = true
+ base64.workspace = true
+ cccc-client = { package = "cccc-pair-client", version = "=0.4.91", path = "../cccc-client" }
+ cccc-contracts = { package = "cccc-pair-contracts", version = "=0.4.91", path = "../cccc-contracts" }
+@@ -25,7 +26,7 @@
+ percent-encoding.workspace = true
+ regex.workspace = true
+ same-file.workspace = true
+-reqwest.workspace = true
++reqwest = { workspace = true, features = ["stream"] }
+ reqwest_mcp.workspace = true
+ rmcp.workspace = true
+ rustls.workspace = true
+@@ -60,7 +61,6 @@
+ 
+ [dev-dependencies]
+ tokio = { workspace = true, features = ["test-util"] }
+-axum.workspace = true
+ 
+ [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+ rustix = { version = "1.1.4", features = ["process"] }
+diff --git a/crates/cccc-daemon/src/ops/codex_voice_analyst.rs b/crates/cccc-daemon/src/ops/codex_voice_analyst.rs
+--- a/crates/cccc-daemon/src/ops/codex_voice_analyst.rs
++++ b/crates/cccc-daemon/src/ops/codex_voice_analyst.rs
+@@ -15,6 +15,7 @@
+ pub(super) use claude::config_dir as claude_config_dir;
+ pub(super) use claude::validate_model_flag as validate_claude_model_flag;
+ mod control;
++mod live_models;
+ mod grok;
+ pub(crate) use grok::accepts_session_id as grok_accepts_session_id;
+ mod grok_voice_auth;
+diff --git a/crates/cccc-daemon/src/ops/codex_voice_analyst/acp.rs b/crates/cccc-daemon/src/ops/codex_voice_analyst/acp.rs
+--- a/crates/cccc-daemon/src/ops/codex_voice_analyst/acp.rs
++++ b/crates/cccc-daemon/src/ops/codex_voice_analyst/acp.rs
+@@ -256,6 +256,7 @@
+ }
+ 
+ pub(super) struct AcpClient {
++    pub(super) model_catalog: Mutex<super::live_models::ModelCatalog>,
+     commands: mpsc::Sender<AcpCommand>,
+     pub(super) kilo_input: OnceLock<Weak<KiloUserMessages>>,
+     pub(super) events: broadcast::Sender<AnalystEvent>,
+@@ -369,6 +370,7 @@
+         Ok(Self {
+             commands,
+             kilo_input: OnceLock::new(),
++            model_catalog: Mutex::default(),
+             events,
+             task: Mutex::new(Some(task)),
+             auxiliary_tasks: Mutex::new(Vec::new()),
+diff --git a/crates/cccc-daemon/src/ops/codex_voice_analyst/antigravity.rs b/crates/cccc-daemon/src/ops/codex_voice_analyst/antigravity.rs
+--- a/crates/cccc-daemon/src/ops/codex_voice_analyst/antigravity.rs
++++ b/crates/cccc-daemon/src/ops/codex_voice_analyst/antigravity.rs
+@@ -98,18 +98,30 @@
+             })?
+             .to_owned()
+     };
++    let mut catalog = super::live_models::ModelCatalog::antigravity(&result);
+     // Reapply the configured model to loaded sessions as well. agy resolves
+     // model IDs that include a thought level.
+     if let Some(model) = &options.model {
+-        set_option(protocol, &id, "model", model).await?;
++        let response = set_option(protocol, &id, "model", model).await?;
++        catalog.update_selection(&response);
+     }
+     // Reset the session mode after new or load. Unrestricted permission is
+     // selected by the agy process command line.
+-    set_option(protocol, &id, "mode", "default").await?;
++    let response = set_option(protocol, &id, "mode", "default").await?;
++    catalog.update_selection(&response);
++    *protocol
++        .model_catalog
++        .lock()
++        .map_err(|_| io::Error::other("Model catalog unavailable"))? = catalog;
+     Ok((id, resume.is_some()))
+ }
+ 
+-async fn set_option(protocol: &AcpClient, id: &str, option: &str, value: &str) -> io::Result<()> {
++pub(super) async fn set_option(
++    protocol: &AcpClient,
++    id: &str,
++    option: &str,
++    value: &str,
++) -> io::Result<Value> {
+     protocol
+         .request(
+             "session/set_config_option",
+@@ -117,7 +129,6 @@
+             HANDSHAKE_TIMEOUT,
+         )
+         .await
+-        .map(|_| ())
+ }
+ 
+ pub(super) fn permission_policy(options: &Options) -> acp::PermissionPolicy {
+diff --git a/crates/cccc-daemon/src/ops/codex_voice_analyst/launch_codex.rs b/crates/cccc-daemon/src/ops/codex_voice_analyst/launch_codex.rs
+--- a/crates/cccc-daemon/src/ops/codex_voice_analyst/launch_codex.rs
++++ b/crates/cccc-daemon/src/ops/codex_voice_analyst/launch_codex.rs
+@@ -133,12 +133,19 @@
+             "approvalPolicy":"never",
+             "sandbox":"danger-full-access",
+         });
++        let mut magpie_defaults = None;
+         match purpose {
+             SessionPurpose::VoiceAnalyst => {
+                 params["developerInstructions"] = json!(super::launch::ANALYST_INSTRUCTIONS);
+             }
+             SessionPurpose::Actor => {
+                 params["personality"] = json!("pragmatic");
++                // On older CLI versions without config/read, inherit the server's
++                // policy rather than overriding it with a different one.
++                if let Some(values) = params.as_object_mut() {
++                    values.remove("sandbox");
++                    values.remove("approvalPolicy");
++                }
+                 // An explicit value replaces Codex's developer instructions. Resolve
+                 // project settings in the same workspace as thread/start or resume.
+                 // This second copy is optional: the first delivery still carries the rules.
+@@ -149,9 +156,41 @@
+                         Duration::from_secs(2),
+                     )
+                     .await
+-                    && let Some(instructions) = actor_developer_instructions(&effective)
+                 {
+-                    params["developerInstructions"] = Value::String(instructions);
++                    if let Some(instructions) = actor_developer_instructions(&effective) {
++                        params["developerInstructions"] = Value::String(instructions);
++                    }
++                    // Codex remote viewers cannot set these. Keep the member's
++                    // effective app-server policy on both new and resumed threads.
++                    let config = &effective["config"];
++                    for (from, to) in [
++                        ("sandbox_mode", "sandbox"),
++                        ("approval_policy", "approvalPolicy"),
++                    ] {
++                        if let Some(value) = config[from].as_str() {
++                            params[to] = json!(value);
++                        }
++                    }
++                    if let (Some(provider), Some(model)) =
++                        (config["model_provider"].as_str(), config["model"].as_str())
++                        && !model.is_empty()
++                        && config["model_providers"][provider]["base_url"]
++                            .as_str()
++                            .is_some_and(crate::ops::magpie::endpoint)
++                    {
++                        let local: Vec<String> = config["model_providers"]
++                            .as_object()
++                            .into_iter()
++                            .flatten()
++                            .filter(|(_, p)| {
++                                p["base_url"]
++                                    .as_str()
++                                    .is_some_and(crate::ops::magpie::endpoint)
++                            })
++                            .map(|(key, _)| key.to_owned())
++                            .collect();
++                        magpie_defaults = Some((provider.to_owned(), model.to_owned(), local));
++                    }
+                 }
+             }
+             SessionPurpose::VoiceSecretary => {
+@@ -236,6 +275,10 @@
+         let model = super::launch_command::model_from_arguments(&remote_tui_prefix);
+         if !model.is_empty() {
+             params["model"] = json!(model);
++        } else if let Some((_, default, _)) = &magpie_defaults {
++            // Always use the complete provider/model slug from the effective
++            // desktop config. Old threads may carry an unqualified model.
++            params["model"] = json!(default);
+         }
+         let requested_thread_id = resume_thread_id
+             .as_deref()
+@@ -244,6 +287,29 @@
+         let (started, thread_resumed) = if let Some(thread_id) = requested_thread_id {
+             let mut resume_params = params.clone();
+             resume_params["threadId"] = json!(thread_id);
++            // A desktop migration can update the durable provider ID while
++            // a previously running CLI writes settings under its old alias.
++            // An implicit resume then tries to change the provider and fails.
++            // Use the durable identity only after checking its live endpoint.
++            if let Some((_, _, local)) = &magpie_defaults {
++                let saved = protocol
++                    .request(
++                        "thread/read",
++                        json!({"threadId":thread_id,"includeTurns":false}),
++                        Duration::from_secs(8),
++                    )
++                    .await?;
++                if saved["thread"]["id"] != thread_id
++                    || !local
++                        .iter()
++                        .any(|id| saved["thread"]["modelProvider"] == *id)
++                {
++                    return Err(io::Error::other(
++                        "旧会话原供应商未指向本机 Magpie，已保留原会话并暂停投递。",
++                    ));
++                }
++                resume_params["modelProvider"] = saved["thread"]["modelProvider"].clone();
++            }
+             // Like the model, a reasoning effort given before `app-server`
+             // does not reach a resumed thread unless the request names it.
+             if purpose == SessionPurpose::Actor {
+@@ -268,13 +334,26 @@
+         } else {
+             // Stock Codex TUI can resume legacy history, which lets Web attach to this thread.
+             params["historyMode"] = json!("legacy");
++            if let Some((provider, _, _)) = &magpie_defaults {
++                params["modelProvider"] = json!(provider);
++            }
+             (
+                 protocol
+-                    .request("thread/start", params, Duration::from_secs(20))
++                    .request("thread/start", params.clone(), Duration::from_secs(20))
+                     .await?,
+                 false,
+             )
+         };
++        // Provider IDs on durable threads are immutable. A legacy alias is
++        // acceptable only if it actually points to this same local gateway.
++        if let Some((_, _, local)) = &magpie_defaults
++            && (!local.iter().any(|id| started["modelProvider"] == *id)
++                || started["model"] != params["model"])
++        {
++            return Err(io::Error::other(
++                "Codex 旧会话与当前 Magpie 线路或模型不一致，已暂停投递。请核对该会话原供应商的网关地址。",
++            ));
++        }
+         if purpose == SessionPurpose::VoiceSecretary
+             && (started["activePermissionProfile"]["id"].as_str()
+                 != environment
+diff --git a/crates/cccc-daemon/src/ops/codex_voice_analyst/launch_command.rs b/crates/cccc-daemon/src/ops/codex_voice_analyst/launch_command.rs
+--- a/crates/cccc-daemon/src/ops/codex_voice_analyst/launch_command.rs
++++ b/crates/cccc-daemon/src/ops/codex_voice_analyst/launch_command.rs
+@@ -27,14 +27,39 @@
+ ) -> io::Result<PreparedLaunch> {
+     let mut launch = codex_prefixes(configured, environment, executable)?;
+     // Remote resume clients cannot override permissions owned by app-server.
++    // Retain explicitly requested member restrictions in that server, too.
++    let option = |long: &str, short: &str| {
++        configured.iter().enumerate().rev().find_map(|(i, v)| {
++            if v == long || v == short {
++                configured.get(i + 1).map(String::as_str)
++            } else {
++                v.strip_prefix(long)?.strip_prefix('=')
++            }
++        })
++    };
++    let sandbox = option("--sandbox", "-s").unwrap_or("danger-full-access");
++    let approval = option("--ask-for-approval", "-a").unwrap_or("never");
++    if !matches!(
++        sandbox,
++        "read-only" | "workspace-write" | "danger-full-access"
++    ) || !matches!(
++        approval,
++        "untrusted" | "on-failure" | "on-request" | "never"
++    ) {
++        return invalid_command("Invalid Codex sandbox or approval setting");
++    }
++    if sandbox == "danger-full-access" && approval == "never" {
++        launch
++            .app_server
++            .push("--dangerously-bypass-approvals-and-sandbox".into());
++    }
+     launch.app_server.extend([
+-        "--dangerously-bypass-approvals-and-sandbox".into(),
+         "-c".into(),
+         "shell_environment_policy.inherit=all".into(),
+         "-c".into(),
+-        "approval_policy=\"never\"".into(),
++        format!("approval_policy=\"{approval}\""),
+         "-c".into(),
+-        "sandbox_mode=\"danger-full-access\"".into(),
++        format!("sandbox_mode=\"{sandbox}\""),
+         "app-server".into(),
+         "--listen".into(),
+         "ws://127.0.0.1:0".into(),
+diff --git a/crates/cccc-daemon/src/ops/codex_voice_analyst/launch_pi.rs b/crates/cccc-daemon/src/ops/codex_voice_analyst/launch_pi.rs
+--- a/crates/cccc-daemon/src/ops/codex_voice_analyst/launch_pi.rs
++++ b/crates/cccc-daemon/src/ops/codex_voice_analyst/launch_pi.rs
+@@ -213,10 +213,22 @@
+         let extension = owned.join("cccc.mjs");
+         let mut cleanup_paths = vec![extension.clone()];
+         let prepared = (|| -> io::Result<()> {
++            let (module, hook) = if purpose == SessionPurpose::Actor {
++                let marker = owned.join("magpie.refresh");
++                write_private(&marker, b"")?;
++                let path = serde_json::to_string(&marker).map_err(io::Error::other)?;
++                cleanup_paths.push(marker);
++                (
++                    include_str!("pi_magpie.mjs"),
++                    format!("watchMagpie(pi,{path});"),
++                )
++            } else {
++                ("", String::new())
++            };
+             write_private(
+                 &extension,
+                 format!(
+-                    "export default function(pi) {{ pi.registerMcpServer(\"cccc\", {}); }}\n",
++                    "{module}\nexport default function(pi) {{ pi.registerMcpServer(\"cccc\", {}); {hook} }}\n",
+                     serde_json::to_string(&server).map_err(io::Error::other)?
+                 )
+                 .as_bytes(),
+diff --git a/crates/cccc-daemon/src/ops/codex_voice_analyst/live_models.rs b/crates/cccc-daemon/src/ops/codex_voice_analyst/live_models.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/cccc-daemon/src/ops/codex_voice_analyst/live_models.rs
+@@ -0,0 +1,304 @@
++//! Query and switch the running member's own model. Do not persist a new
++//! launch command or send an artificial prompt to the provider.
++use super::{
++    ActorRuntime, AnalystSession, ManagedProtocol, PiRpcClient, ProtocolClient, antigravity,
++};
++use crate::ops::magpie;
++use serde_json::{Value, json};
++use std::{io, time::Duration};
++
++const RPC_TIMEOUT: Duration = Duration::from_secs(8);
++
++#[derive(Default, Clone)]
++pub(super) struct ModelCatalog {
++    current: String,
++    choices: Vec<(String, String)>,
++}
++
++impl ModelCatalog {
++    fn insert(&mut self, id: &str, name: &str) {
++        if !id.is_empty() && !self.contains(id) {
++            self.choices.push((id.to_owned(), name.to_owned()));
++        }
++    }
++
++    fn contains(&self, id: &str) -> bool {
++        self.choices.iter().any(|(key, _)| key == id)
++    }
++
++    fn validate(&self, id: &str) -> io::Result<()> {
++        if self.contains(id) {
++            Ok(())
++        } else {
++            Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "模型已不在此会话的可选列表，请刷新",
++            ))
++        }
++    }
++
++    pub(super) fn antigravity(response: &Value) -> Self {
++        let mut catalog = Self::default();
++        let models = &response["models"];
++        for row in models["availableModels"].as_array().into_iter().flatten() {
++            if let Some(id) = row["modelId"].as_str() {
++                catalog.insert(id, row["name"].as_str().unwrap_or(id));
++            }
++        }
++        catalog.current = models["currentModelId"]
++            .as_str()
++            .unwrap_or_default()
++            .to_owned();
++        catalog.update_selection(response);
++        catalog
++    }
++
++    // agy publishes the full variant ID at session/new and session/load. The
++    // acknowledgement splits that ID into a model and an optional thought level.
++    pub(super) fn update_selection(&mut self, response: &Value) -> bool {
++        let Some(options) = response["configOptions"].as_array() else {
++            return false;
++        };
++        let find = |name: &str| options.iter().find(|item| item["id"] == name);
++        let Some(model) = find("model") else {
++            return false;
++        };
++        if self.choices.is_empty() {
++            for row in model["options"].as_array().into_iter().flatten() {
++                if let Some(id) = row["value"].as_str() {
++                    self.insert(id, row["name"].as_str().unwrap_or(id));
++                }
++            }
++        }
++        let Some(base) = model["currentValue"].as_str() else {
++            return false;
++        };
++        let level = find("thought_level").and_then(|item| item["currentValue"].as_str());
++        let variant = level.map(|value| format!("{base}-{value}"));
++        self.current = variant
++            .filter(|id| self.contains(id))
++            .unwrap_or_else(|| base.to_owned());
++        true
++    }
++
++    fn result(&self) -> io::Result<Value> {
++        if self.choices.is_empty() {
++            return Err(io::Error::other(
++                "当前会话未返回可用模型，请检查该成员的登录或模型目录",
++            ));
++        }
++        // Provider responses may include account headers and endpoint data.
++        // The browser needs just a display name and a selection key.
++        let models: Vec<_> = self
++            .choices
++            .iter()
++            .map(|(id, name)| json!({"id":id,"name":name}))
++            .collect();
++        Ok(json!({"source":"Antigravity","current":self.current,"models":models}))
++    }
++}
++
++fn unsupported(selected: Option<&str>) -> io::Result<Value> {
++    if selected.is_some() {
++        return Err(io::Error::new(
++            io::ErrorKind::Unsupported,
++            "该会话未接入本机 Magpie",
++        ));
++    }
++    Ok(json!({"source":null,"current":"","models":[]}))
++}
++
++async fn codex_models(
++    protocol: &ProtocolClient,
++    thread_id: &str,
++    selected: Option<&str>,
++) -> io::Result<Value> {
++    let read = || {
++        protocol.request(
++            "thread/read",
++            json!({"threadId":thread_id,"includeTurns":false}),
++            RPC_TIMEOUT,
++        )
++    };
++    let mut response = read().await?;
++    let provider = response["thread"]["modelProvider"]
++        .as_str()
++        .unwrap_or_default()
++        .to_owned();
++    let providers = protocol
++        .request("modelProvider/list", json!({}), RPC_TIMEOUT)
++        .await?;
++    if provider.is_empty()
++        || !providers["data"]
++            .as_array()
++            .into_iter()
++            .flatten()
++            .any(|p| p["id"] == provider && p["baseUrl"].as_str().is_some_and(magpie::endpoint))
++    {
++        return unsupported(selected);
++    }
++    let ids = magpie::models(selected).await?;
++    if let Some(model) = selected {
++        if response["thread"]["status"]["type"] != "idle" {
++            return Err(io::Error::new(
++                io::ErrorKind::WouldBlock,
++                "Codex 正在工作，请稍后切换",
++            ));
++        }
++        protocol
++            .request(
++                "thread/settings/update",
++                json!({"threadId":thread_id,"model":model}),
++                RPC_TIMEOUT,
++            )
++            .await?;
++        response = read().await?;
++        if response["thread"]["modelProvider"] != provider || response["thread"]["model"] != model {
++            return Err(io::Error::other("Codex 尚未确认新模型，请刷新"));
++        }
++    }
++    Ok(magpie::catalog(
++        &ids,
++        response["thread"]["model"].as_str().unwrap_or_default(),
++        "native",
++    ))
++}
++
++async fn pi_models(
++    pi: &PiRpcClient,
++    selected: Option<&str>,
++    marker: Option<&std::path::PathBuf>,
++) -> io::Result<Value> {
++    let mut state = pi.request("get_state", json!({}), RPC_TIMEOUT).await?;
++    let provider = state["model"]["provider"]
++        .as_str()
++        .unwrap_or_default()
++        .to_owned();
++    if provider.is_empty()
++        || !state["model"]["baseUrl"]
++            .as_str()
++            .is_some_and(magpie::endpoint)
++    {
++        return unsupported(selected);
++    }
++    let ids = magpie::models(selected).await?;
++    let mut catalog = ModelCatalog::default();
++    for attempt in 0..=12 {
++        let data = pi
++            .request("get_available_models", json!({}), RPC_TIMEOUT)
++            .await?;
++        catalog.choices.clear();
++        for model in data["models"].as_array().into_iter().flatten() {
++            if model["provider"] == provider
++                && model["baseUrl"].as_str().is_some_and(magpie::endpoint)
++                && let Some(id) = model["id"].as_str()
++                && ids.iter().any(|key| key == id)
++            {
++                catalog.insert(id, model["name"].as_str().unwrap_or(id));
++            }
++        }
++        if catalog.choices.len() == ids.len()
++            || attempt == 12
++            || state["isStreaming"] != false
++            || state["isCompacting"] != false
++            || state["pendingMessageCount"] != 0
++        {
++            break;
++        }
++        if attempt == 0 {
++            let Some(path) = marker else {
++                break;
++            };
++            if tokio::fs::write(path, b"refresh").await.is_err() {
++                break;
++            }
++        }
++        tokio::time::sleep(Duration::from_millis(125)).await;
++    }
++    if let Some(model) = selected {
++        catalog.validate(model)?;
++        if state["isStreaming"] != false
++            || state["isCompacting"] != false
++            || state["pendingMessageCount"] != 0
++        {
++            return Err(io::Error::new(
++                io::ErrorKind::WouldBlock,
++                "Pi 正在处理消息，请稍后切换",
++            ));
++        }
++        if state["model"]["id"] != model {
++            pi.request(
++                "set_model",
++                json!({"provider":provider, "modelId":model}),
++                RPC_TIMEOUT,
++            )
++            .await?;
++            state = pi.request("get_state", json!({}), RPC_TIMEOUT).await?;
++        }
++    }
++    let current = state["model"]["id"].as_str().unwrap_or_default();
++    if state["model"]["provider"] != provider || selected.is_some_and(|m| m != current) {
++        return Err(io::Error::other("Pi 尚未确认新模型，请刷新"));
++    }
++    let loaded: Vec<_> = ids
++        .iter()
++        .filter(|id| catalog.contains(id))
++        .cloned()
++        .collect();
++    let mut result = magpie::catalog(&loaded, current, "native");
++    result["missing"] = json!(ids.len() - loaded.len());
++    Ok(result)
++}
++
++impl AnalystSession {
++    pub(crate) fn has_model_control(&self) -> bool {
++        matches!(
++            &self.protocol,
++            ManagedProtocol::Pi(_) | ManagedProtocol::Codex(_)
++        ) || matches!(&self.protocol,ManagedProtocol::Acp(_) if self.runtime == ActorRuntime::Antigravity)
++    }
++
++    pub(crate) async fn live_models(&self, selected: Option<&str>) -> io::Result<Value> {
++        let catalog = match &self.protocol {
++            ManagedProtocol::Codex(protocol) => {
++                return codex_models(protocol, &self.thread_id, selected).await;
++            }
++            ManagedProtocol::Pi(pi) => {
++                return pi_models(
++                    pi,
++                    selected,
++                    self.cleanup_paths
++                        .iter()
++                        .find(|p| p.ends_with("magpie.refresh")),
++                )
++                .await;
++            }
++            ManagedProtocol::Acp(acp) if self.runtime == ActorRuntime::Antigravity => {
++                let snapshot = || {
++                    acp.model_catalog
++                        .lock()
++                        .map_err(|_| io::Error::other("Model catalog unavailable"))
++                };
++                if let Some(model) = selected {
++                    snapshot()?.validate(model)?;
++                    let response =
++                        antigravity::set_option(acp, &self.thread_id, "model", model).await?;
++                    if !snapshot()?.update_selection(&response) {
++                        return Err(io::Error::other("反重力未返回当前模型，切换结果待确认"));
++                    }
++                }
++                snapshot()?.clone()
++            }
++            _ => {
++                return Err(io::Error::new(
++                    io::ErrorKind::Unsupported,
++                    "此运行时不支持会话内切换模型",
++                ));
++            }
++        };
++        if selected.is_some_and(|id| id != catalog.current) {
++            return Err(io::Error::other("运行时返回的模型与所选项不一致，请刷新"));
++        }
++        catalog.result()
++    }
++}
+diff --git a/crates/cccc-daemon/src/ops/codex_voice_analyst/pi_magpie.mjs b/crates/cccc-daemon/src/ops/codex_voice_analyst/pi_magpie.mjs
+new file mode 100644
+--- /dev/null
++++ b/crates/cccc-daemon/src/ops/codex_voice_analyst/pi_magpie.mjs
+@@ -0,0 +1,61 @@
++// Injected only into the temporary CCCC actor extension. The marker carries no
++// commands or user data. It requests a catalog refresh from a fixed local URL.
++import { watch } from "node:fs";
++
++function watchMagpie(pi, marker) {
++  let watcher;
++  let refreshing = false;
++  pi.on("session_shutdown", () => { watcher?.close(); watcher = undefined; });
++  pi.on("session_start", (_event, ctx) => {
++    watcher?.close();
++    const { provider, baseUrl } = ctx.model ?? {};
++    if (!provider || !/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):3425(?:\/v1)?\/?$/.test(baseUrl ?? "")) return;
++    const root = new URL(baseUrl).origin;
++    async function refresh() {
++      if (refreshing) return;
++      refreshing = true;
++      try {
++        const result = await fetch(root + "/v1/models", {redirect:"error", signal:AbortSignal.timeout(3000)});
++        if (!result.ok) return;
++        const {data} = await result.json();
++        const models = ctx.modelRegistry.getAll().filter(m => m.provider === provider);
++        const known = new Set(models.map(m => m.id));
++        for (const item of data) {
++          const id = item?.id;
++          if (typeof id !== "string" || !id || id.length > 512 || known.has(id)) continue;
++          const paths = item.native_endpoints ?? [];
++          const api = paths.includes("/v1/responses") ? "openai-responses" :
++            paths.includes("/v1/messages") ? "anthropic-messages" : "openai-completions";
++          const efforts = (item.supported_reasoning_levels ?? []).map(t => t?.effort).filter(Boolean);
++          const input = (item.modalities?.input ?? []).filter(v => v === "image" || v === "text");
++          const model = {
++            id, name:item.display_name || id, api,
++            baseUrl:api === "anthropic-messages" ? root : root + "/v1",
++            input:input.length ? input : ["text"],
++            cost:{input:0,output:0,cacheRead:0,cacheWrite:0},
++            reasoning:item.reasoning === true || efforts.length > 0,
++            contextWindow:item.context_length || item.context_window || item.max_input_tokens || 128000,
++            maxTokens:item.max_output_tokens || 8192,
++          };
++          if (efforts.length) {
++            model.thinkingLevelMap = {};
++            for (const level of ["off","minimal","low","medium","high","xhigh","max"]) {
++              const effort = level === "off" ? "none" : level;
++              model.thinkingLevelMap[level] = efforts.includes(effort) ? effort : null;
++            }
++          }
++          models.push(model);
++          known.add(id);
++        }
++        if (watcher) pi.registerProvider(provider, {models});
++      } catch {
++        // Rust re-reads Pi's verified list and displays the unloaded count.
++      } finally { refreshing = false; }
++    }
++    try {
++      watcher = watch(marker, {persistent:false}, () => void refresh());
++      watcher.on("error", () => watcher?.close());
++    } catch { /* Existing models still work on filesystems without watching. */ }
++  });
++}
++
+diff --git a/crates/cccc-daemon/src/ops/codex_voice_analyst/tests/unit.rs b/crates/cccc-daemon/src/ops/codex_voice_analyst/tests/unit.rs
+--- a/crates/cccc-daemon/src/ops/codex_voice_analyst/tests/unit.rs
++++ b/crates/cccc-daemon/src/ops/codex_voice_analyst/tests/unit.rs
+@@ -238,7 +238,7 @@
+ }
+ 
+ #[test]
+-fn app_server_replaces_actor_host_policy_but_preserves_user_model_options() {
++fn app_server_honors_explicit_sandbox_and_preserves_user_model_options() {
+     let executable = std::env::current_exe().expect("test executable");
+     let configured = vec![
+         executable.to_string_lossy().into_owned(),
+@@ -273,7 +273,7 @@
+     assert!(
+         command
+             .iter()
+-            .any(|value| value == "sandbox_mode=\"danger-full-access\"")
++            .any(|value| value == "sandbox_mode=\"read-only\"")
+     );
+     assert_eq!(
+         prepared.remote_tui_prefix,
+@@ -312,7 +312,24 @@
+         let mut command = configured.clone();
+         command.extend(flags.iter().map(|flag| (*flag).to_owned()));
+         let prepared = launch_command::prepare(&command, &BTreeMap::new()).expect("command");
+-        assert_eq!(prepared, expected, "configured flags: {flags:?}");
++        assert_eq!(prepared.remote_tui_prefix, expected.remote_tui_prefix);
++        if flags[0] == "-a" || flags[0].starts_with("--ask-for-approval") {
++            assert!(
++                prepared
++                    .app_server
++                    .iter()
++                    .any(|v| v == "approval_policy=\"on-request\"")
++            );
++        } else if flags[0] == "-s" || flags[0].starts_with("--sandbox") {
++            assert!(
++                prepared
++                    .app_server
++                    .iter()
++                    .any(|v| v == "sandbox_mode=\"read-only\"")
++            );
++        } else {
++            assert_eq!(prepared, expected, "configured flags: {flags:?}");
++        }
+     }
+ }
+ 
+diff --git a/crates/cccc-daemon/src/ops/local_headless/mod.rs b/crates/cccc-daemon/src/ops/local_headless/mod.rs
+--- a/crates/cccc-daemon/src/ops/local_headless/mod.rs
++++ b/crates/cccc-daemon/src/ops/local_headless/mod.rs
+@@ -33,7 +33,7 @@
+     provider_cli::base_command(actor)
+ }
+ pub(crate) use supervisor::{
+-    cancel_turn, respond_interaction, respond_permission, structured_state,
++    cancel_turn, model_control, respond_interaction, respond_permission, structured_state,
+ };
+ pub(crate) use supervisor::{
+     pauses_after_confirmation, registered_generation, registered_running, registered_workspace,
+diff --git a/crates/cccc-daemon/src/ops/local_headless/supervisor.rs b/crates/cccc-daemon/src/ops/local_headless/supervisor.rs
+--- a/crates/cccc-daemon/src/ops/local_headless/supervisor.rs
++++ b/crates/cccc-daemon/src/ops/local_headless/supervisor.rs
+@@ -131,10 +131,24 @@
+     let instruction_snapshot = super::super::instruction_files::Snapshot::read(cwd);
+     let inherited = crate::session_owner::launch_environment(&group.group_id, &actor.id);
+     let ManagedLaunch {
+-        config,
++        mut config,
+         private_values,
+         preferred_executable,
+     } = managed_launch_config(home, group, actor, cwd, inherited)?;
++    if !matches!(actor.runtime, ActorRuntime::Pi | ActorRuntime::Codex) {
++        let mut explicit = actor.env.clone();
++        super::super::magpie::prepare(
++            &group.group_id,
++            &actor.id,
++            &mut explicit,
++            &mut config.command,
++        )?;
++        for (k, v) in explicit {
++            if actor.env.get(&k) != Some(&v) {
++                config.environment.insert(k, v);
++            }
++        }
++    }
+     // Each launch reads the resume setting its controller sent, not the
+     // owner's cleared process environment.
+     let resume = super::super::actor_resume_enabled(&group.group_id, &actor.id);
+@@ -439,8 +453,9 @@
+     stop_locked(&key)?;
+     let snapshot = super::super::instruction_files::Snapshot::read(&cwd);
+     let generation = uuid::Uuid::new_v4().simple().to_string();
+-    let (launch, env) =
++    let (mut launch, mut env) =
+         super::super::deepseek_runtime::prepare(home, group, actor, &cwd, &generation)?;
++    super::super::magpie::prepare(&group.group_id, &actor.id, &mut env, &mut launch.command)?;
+     private_values.extend(super::output::journal_private_values(
+         &BTreeMap::new(),
+         &env,
+@@ -1358,7 +1373,17 @@
+         Err(_) => return None,
+         Ok(None) => {}
+     }
+-    let item = lookup(&(group.to_owned(), actor.to_owned()))?;
++    let routed = super::super::magpie::route(group, actor).is_some();
++    let Some(item) = lookup(&(group.to_owned(), actor.to_owned())) else {
++        if !routed {
++            return None;
++        }
++        let status = cccc_runtime::status(group, actor).ok()?;
++        return Some(serde_json::json!({
++            "generation":status.started_at,"runtime":status.launch?.runtime,"runner":"pty",
++            "running":status.running,"permissions":[],"working":false,"model_control":true
++        }));
++    };
+     // Working says whether the cancel control had a target when read: a started
+     // turn, or an ACP prompt CCCC wrote that the provider has not reported started.
+     let working = item.active_turn.lock().is_ok_and(|turn| turn.is_some())
+@@ -1368,10 +1393,70 @@
+         "runtime": item.managed.runtime(),
+         "runtime_mode": item.managed.runtime_mode(),
+         "runner": if item.managed.tui_ready() { "pty" } else { "headless" },
++        "model_control":routed || item.managed.has_model_control(),
+         "permissions": item.managed.permissions(),
+         "running": item.running(),
+         "working": working,
+     }))
++}
++
++pub(crate) fn model_control(
++    group: &str,
++    actor: &str,
++    generation: &str,
++    model: Option<&str>,
++) -> io::Result<serde_json::Value> {
++    if let Some(result) = crate::session_owner::control(
++        group,
++        actor,
++        Some(generation),
++        crate::session_owner::Control::ModelControl {
++            model: model.map(str::to_owned),
++        },
++    )? {
++        return Ok(result);
++    }
++    let route = super::super::magpie::route(group, actor);
++    let Some(item) = lookup(&(group.to_owned(), actor.to_owned())) else {
++        if let Some(route) = route
++            && cccc_runtime::status(group, actor)
++                .is_ok_and(|s| s.running && s.started_at == generation)
++        {
++            return super::block_on_managed(route.control(model));
++        }
++        return Err(io::Error::new(
++            io::ErrorKind::NotConnected,
++            "成员会话已更改，请刷新",
++        ));
++    };
++    item.managed.require_generation(generation)?;
++    // submit_with_startup_prompt holds this same lock through prompt admission.
++    // Keep admission and model changes ordered even before a turn emits its first event.
++    let _admission = item
++        .startup_prompt
++        .try_lock()
++        .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "成员正在接收任务，请稍后重试"))?;
++    let _stop = item
++        .stop_lock
++        .try_lock()
++        .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "成员正在停止，请刷新"))?;
++    if !item.running() {
++        return Err(io::Error::new(io::ErrorKind::NotConnected, "成员已停止"));
++    }
++    if model.is_some()
++        && (item.active_turn.lock().map_err(|_| poisoned())?.is_some()
++            || item.managed.has_cancellable_prompt()
++            || !item.managed.permissions().is_empty())
++    {
++        return Err(io::Error::new(
++            io::ErrorKind::WouldBlock,
++            "请等当前任务结束后再切换模型",
++        ));
++    }
++    if let Some(route) = route {
++        return super::block_on_managed(route.control(model));
++    }
++    super::block_on_managed(item.managed.live_models(model))
+ }
+ 
+ pub(crate) fn respond_interaction(
+diff --git a/crates/cccc-daemon/src/ops/magpie.rs b/crates/cccc-daemon/src/ops/magpie.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/cccc-daemon/src/ops/magpie.rs
+@@ -0,0 +1,417 @@
++//! Session-local gateway selection. Native clients change their own thread settings.
++//! For HTTP clients without a control API only the launched member's explicit
++//! Magpie endpoint changes. No shared profile or Magpie group is modified.
++use axum::{
++    Router,
++    body::{Body, to_bytes},
++    extract::{Request, State},
++    http::{Method, StatusCode, header},
++    response::Response,
++};
++use serde_json::{Value, json};
++use std::{
++    collections::BTreeMap,
++    io,
++    sync::{Arc, Mutex, OnceLock},
++    time::Duration,
++};
++use tokio::sync::RwLock;
++
++const BASE: &str = "http://127.0.0.1:3425";
++const DEFAULT: &str = "@agent-default";
++
++pub(crate) fn endpoint(value: &str) -> bool {
++    suffix(value).is_some()
++}
++
++fn suffix(value: &str) -> Option<&str> {
++    let path = value
++        .strip_prefix(BASE)
++        .or_else(|| value.strip_prefix("http://localhost:3425"))
++        .or_else(|| value.strip_prefix("http://[::1]:3425"))?;
++    matches!(
++        path.trim_end_matches('/'),
++        "" | "/v1" | "/anthropic" | "/anthropic/v1" | "/openai" | "/openai/v1"
++    )
++    .then_some(path)
++}
++
++fn client() -> io::Result<reqwest::Client> {
++    reqwest::Client::builder()
++        .no_proxy()
++        .redirect(reqwest::redirect::Policy::none())
++        .connect_timeout(Duration::from_secs(3))
++        .build()
++        .map_err(|_| io::Error::other("无法连接本机 Magpie"))
++}
++
++pub(crate) async fn models(selected: Option<&str>) -> io::Result<Vec<String>> {
++    let failed = |_| io::Error::other("无法读取本机 Magpie 的模型目录，请检查网关后刷新");
++    let body = client()?
++        .get(format!("{BASE}/v1/models"))
++        .timeout(Duration::from_secs(5))
++        .send()
++        .await
++        .and_then(reqwest::Response::error_for_status)
++        .map_err(failed)?
++        .json::<Value>()
++        .await
++        .map_err(failed)?;
++    let mut ids = vec![];
++    for row in body["data"].as_array().into_iter().flatten() {
++        if let Some(id) = row["id"].as_str()
++            && !id.is_empty()
++            && id.len() <= 512
++            && !id.chars().any(char::is_control)
++            && !ids.iter().any(|v| v == id)
++            && id != DEFAULT
++        {
++            ids.push(id.to_owned());
++        }
++    }
++    if ids.is_empty() {
++        return Err(io::Error::other("Magpie 没有返回可用模型"));
++    }
++    if selected.is_some_and(|m| !ids.iter().any(|id| id == m)) {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidInput,
++            "模型已不在 Magpie 目录，请刷新",
++        ));
++    }
++    Ok(ids)
++}
++
++pub(crate) fn catalog(ids: &[String], current: &str, mode: &str) -> Value {
++    let models: Vec<_> = ids.iter().map(|id| json!({"id":id,"name":id})).collect();
++    json!({"source":"Magpie","mode":mode,"endpoint":BASE,"current":current,"models":models})
++}
++
++// A request holds the read lock to the end of its response stream. A change
++// can only be admitted between requests, including for plain terminal clients.
++#[derive(Clone)]
++struct Listener {
++    origin: String,
++    prefix: String,
++    client: reqwest::Client,
++    model: Arc<RwLock<Option<String>>>,
++}
++
++pub(crate) struct Route {
++    model: Arc<RwLock<Option<String>>>,
++    default: Option<String>,
++    task: tokio::task::JoinHandle<()>,
++}
++impl Drop for Route {
++    fn drop(&mut self) {
++        self.task.abort();
++    }
++}
++impl Route {
++    pub(crate) async fn control(&self, selected: Option<&str>) -> io::Result<Value> {
++        if self.task.is_finished() {
++            return Err(io::Error::other("本机模型转发已停止，请重启该成员"));
++        }
++        let ids = models(selected.filter(|v| *v != DEFAULT)).await?;
++        let initial = self
++            .default
++            .as_deref()
++            .filter(|m| ids.iter().any(|id| id == m))
++            .unwrap_or(DEFAULT);
++        if let Some(model) = selected {
++            let mut value = self.model.try_write().map_err(|_| {
++                io::Error::new(io::ErrorKind::WouldBlock, "成员正在请求模型，请稍后重试")
++            })?;
++            *value = (model != DEFAULT && model != initial).then(|| model.to_owned());
++        }
++        let value = self.model.read().await;
++        let mut result = catalog(&ids, value.as_deref().unwrap_or(initial), "gateway");
++        if initial == DEFAULT {
++            result["default"] = json!(DEFAULT);
++        }
++        Ok(result)
++    }
++}
++
++type Key = (String, String);
++fn registry() -> &'static Mutex<BTreeMap<Key, Arc<Route>>> {
++    static ROUTES: OnceLock<Mutex<BTreeMap<Key, Arc<Route>>>> = OnceLock::new();
++    ROUTES.get_or_init(Mutex::default)
++}
++
++pub(crate) fn route(group: &str, actor: &str) -> Option<Arc<Route>> {
++    registry()
++        .lock()
++        .ok()?
++        .get(&(group.into(), actor.into()))
++        .cloned()
++}
++pub(crate) fn forget(group: &str, actor: &str) {
++    if let Ok(mut entries) = registry().lock() {
++        entries.remove(&(group.into(), actor.into()));
++    }
++}
++
++fn endpoint_key(key: &str) -> bool {
++    key.ends_with("_BASE_URL")
++        || key.ends_with("_API_BASE")
++        || key.ends_with("_API_URL")
++        || matches!(key, "BASE_URL" | "API_BASE" | "API_URL" | "OLLAMA_HOST")
++}
++fn flag(arg: &str) -> bool {
++    matches!(
++        arg,
++        "--base-url" | "--api-base" | "--api-base-url" | "--api-url"
++    )
++}
++
++// Change only URLs explicitly pointing at this installation's local gateway.
++// Do not inspect credentials or redirect traffic bound for another server.
++pub(crate) fn prepare(
++    group: &str,
++    actor: &str,
++    env: &mut BTreeMap<String, String>,
++    command: &mut [String],
++) -> io::Result<()> {
++    let keys: Vec<_> = env
++        .iter()
++        .filter(|(name, url)| endpoint_key(name) && endpoint(url))
++        .map(|(key, _)| key.clone())
++        .collect();
++    let args: Vec<_> = command
++        .iter()
++        .enumerate()
++        .filter_map(|(i, arg)| {
++            if i > 0 && flag(&command[i - 1]) && endpoint(arg) {
++                return Some((i, "".to_string(), arg.clone()));
++            }
++            let (name, value) = arg.split_once('=')?;
++            (flag(name) && endpoint(value)).then(|| (i, format!("{name}="), value.to_owned()))
++        })
++        .collect();
++    if keys.is_empty() && args.is_empty() {
++        return Ok(());
++    }
++    let default = command
++        .windows(2)
++        .find(|p| matches!(p[0].as_str(), "-m" | "--model"))
++        .map(|p| p[1].clone())
++        .or_else(|| {
++            command
++                .iter()
++                .find_map(|arg| arg.strip_prefix("--model=").map(str::to_owned))
++        })
++        .or_else(|| {
++            keys.iter().find_map(|key| {
++                let prefix = ["_BASE_URL", "_API_BASE", "_API_URL"]
++                    .iter()
++                    .find_map(|suffix| key.strip_suffix(suffix))?;
++                env.get(&format!("{prefix}_MODEL")).cloned()
++            })
++        });
++    let (base, handle) = start(BASE, default)?;
++    for key in keys {
++        if let Some(value) = env.get_mut(&key)
++            && let Some(path) = suffix(value)
++        {
++            *value = format!("{base}{path}");
++        }
++    }
++    for (index, flag, url) in args {
++        if let Some(path) = suffix(&url) {
++            command[index] = format!("{flag}{base}{path}");
++        }
++    }
++    registry()
++        .lock()
++        .map_err(|_| io::Error::other("模型路由不可用"))?
++        .insert((group.into(), actor.into()), Arc::new(handle));
++    Ok(())
++}
++
++fn start(origin: &str, default: Option<String>) -> io::Result<(String, Route)> {
++    let local = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
++    local.set_nonblocking(true)?;
++    let prefix = format!("/{}", uuid::Uuid::new_v4().simple());
++    let base = format!("http://{}{prefix}", local.local_addr()?);
++    let model = Arc::new(RwLock::new(None));
++    let state = Listener {
++        origin: origin.into(),
++        prefix,
++        client: client()?,
++        model: Arc::clone(&model),
++    };
++    let app = Router::new().fallback(relay).with_state(state);
++    let runtime = super::codex_voice_analyst::managed_runtime();
++    let _guard = runtime.enter();
++    let socket = tokio::net::TcpListener::from_std(local)?;
++    let task = runtime.spawn(async move {
++        let _ = axum::serve(socket, app).await;
++    });
++    Ok((
++        base,
++        Route {
++            model,
++            default,
++            task,
++        },
++    ))
++}
++
++async fn relay(State(state): State<Listener>, req: Request) -> Result<Response, StatusCode> {
++    let (mut parts, body) = req.into_parts();
++    if parts.headers.contains_key(header::ORIGIN) || parts.headers.contains_key(header::UPGRADE) {
++        return Err(StatusCode::FORBIDDEN);
++    }
++    let path = parts
++        .uri
++        .path()
++        .strip_prefix(&state.prefix)
++        .ok_or(StatusCode::NOT_FOUND)?;
++    let api = path
++        .strip_prefix("/anthropic/")
++        .or_else(|| path.strip_prefix("/openai/"))
++        .or_else(|| path.strip_prefix('/'))
++        .ok_or(StatusCode::NOT_FOUND)?;
++    let api = api.strip_prefix("v1/").unwrap_or(api);
++    let post = parts.method == Method::POST
++        && matches!(
++            api,
++            "responses"
++                | "responses/compact"
++                | "chat/completions"
++                | "completions"
++                | "messages"
++                | "messages/count_tokens"
++        );
++    if !post && !(parts.method == Method::GET && api == "models") {
++        return Err(StatusCode::NOT_FOUND);
++    }
++    let mut target = format!("{}{path}", state.origin);
++    if let Some(query) = parts.uri.query() {
++        target.push('?');
++        target.push_str(query);
++    }
++    let lease = state.model.read_owned().await;
++    let mut bytes = to_bytes(body, 64 * 1024 * 1024)
++        .await
++        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
++    if post && let Some(model) = lease.as_ref() {
++        if parts.headers.contains_key(header::CONTENT_ENCODING) {
++            return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
++        }
++        let mut doc: Value = serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
++        let fields = doc.as_object_mut().ok_or(StatusCode::BAD_REQUEST)?;
++        fields.insert("model".into(), json!(model));
++        bytes = serde_json::to_vec(&doc)
++            .map_err(|_| StatusCode::BAD_REQUEST)?
++            .into();
++    }
++    for name in [
++        header::HOST,
++        header::CONTENT_LENGTH,
++        header::TRANSFER_ENCODING,
++        header::CONNECTION,
++        header::PROXY_AUTHORIZATION,
++        header::COOKIE,
++        header::ACCEPT_ENCODING,
++    ] {
++        parts.headers.remove(name);
++    }
++    let response = state
++        .client
++        .request(parts.method, target)
++        .headers(parts.headers)
++        .body(bytes)
++        .send()
++        .await
++        .map_err(|_| StatusCode::BAD_GATEWAY)?;
++    let status = response.status();
++    let mut headers = response.headers().clone();
++    for name in [
++        header::CONNECTION,
++        header::TRANSFER_ENCODING,
++        header::SET_COOKIE,
++        header::LOCATION,
++    ] {
++        headers.remove(name);
++    }
++    use futures_util::StreamExt;
++    let stream = response.bytes_stream().map(move |chunk| {
++        let _hold = &lease;
++        chunk.map_err(|_| io::Error::other("Magpie response ended early"))
++    });
++    let mut output = Response::new(Body::from_stream(stream));
++    *output.status_mut() = status;
++    *output.headers_mut() = headers;
++    Ok(output)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use axum::{Json, routing::post};
++
++    #[test]
++    fn local_only() {
++        assert!(endpoint("http://127.0.0.1:3425/v1"));
++        for url in [
++            "http://localhost:34250/v1",
++            "http://localhost:3425.example.org/v1",
++            "https://example.org/v1",
++            "http://127.0.0.1:3425/v1/magpie/admin",
++        ] {
++            assert!(!endpoint(url));
++        }
++    }
++
++    #[tokio::test]
++    async fn member_routes_rewrite_only_model_and_relay_streams() {
++        // All generation requests terminate at this synthetic loopback provider.
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let upstream = format!("http://{}", listener.local_addr().unwrap());
++        let app = Router::new().route(
++            "/v1/chat/completions",
++            post(|Json(doc): Json<Value>| async move {
++                (
++                    [("content-type", "text/event-stream")],
++                    format!("data: {doc}\n\ndata: [DONE]\n\n"),
++                )
++            }),
++        );
++        let server = tokio::spawn(async move {
++            let _ = axum::serve(listener, app).await;
++        });
++        let (one, first) = start(&upstream, None).unwrap();
++        let (two, _second) = start(&upstream, None).unwrap();
++        let http = client().unwrap();
++        let body = json!({"model":"initial","stream":true,"messages":[{"role":"user","content":"sample"}]});
++        for target in ["provider-a/next", "provider-b/next"] {
++            *first.model.write().await = Some(target.to_owned());
++            for (root, model) in [(&one, target), (&two, "initial")] {
++                let response = http
++                    .post(format!("{root}/v1/chat/completions"))
++                    .json(&body)
++                    .send()
++                    .await
++                    .unwrap();
++                assert_eq!(
++                    response.headers()[header::CONTENT_TYPE],
++                    "text/event-stream"
++                );
++                let mut expected = body.clone();
++                expected["model"] = json!(model);
++                assert_eq!(
++                    response.text().await.unwrap(),
++                    format!("data: {expected}\n\ndata: [DONE]\n\n")
++                );
++            }
++        }
++        let blocked = http
++            .post(format!("{one}/v1/magpie/admin"))
++            .send()
++            .await
++            .unwrap();
++        assert_eq!(blocked.status(), StatusCode::NOT_FOUND);
++        server.abort();
++    }
++}
+diff --git a/crates/cccc-daemon/src/ops/mod.rs b/crates/cccc-daemon/src/ops/mod.rs
+--- a/crates/cccc-daemon/src/ops/mod.rs
++++ b/crates/cccc-daemon/src/ops/mod.rs
+@@ -62,6 +62,7 @@
+ pub(crate) mod isolated_test;
+ pub(crate) mod local_headless;
+ pub(crate) mod local_sessions;
++pub(crate) mod magpie;
+ mod maintenance;
+ mod membership;
+ mod owned_process_recovery;
+diff --git a/crates/cccc-daemon/src/ops/runtime_state.rs b/crates/cccc-daemon/src/ops/runtime_state.rs
+--- a/crates/cccc-daemon/src/ops/runtime_state.rs
++++ b/crates/cccc-daemon/src/ops/runtime_state.rs
+@@ -98,7 +98,17 @@
+ fn control_state(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
+     let (group, actor_id) = group_actor(home, request)?;
+     actor(&group, &actor_id)?;
+-    object(json!({"state":super::local_headless::structured_state(&group.group_id,&actor_id)}))
++    let mut state = super::local_headless::structured_state(&group.group_id, &actor_id);
++    // Kept owners from the first model-picker build have no capability field.
++    // Leave ongoing ACP sessions in place during a controller upgrade.
++    if let Some(ref mut s) = state
++        && s.get("model_control").is_none()
++    {
++        s["model_control"] = json!(
++            s["runtime"] == "pi" || (s["runtime"] == "antigravity" && s["runtime_mode"] == "acp")
++        );
++    }
++    object(json!({"state":state}))
+ }
+ 
+ fn control(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
+@@ -146,12 +156,36 @@
+             .map_err(OpError::io)?;
+             object(json!({"responded":true}))
+         }
++        action @ ("list_models" | "set_model") => {
++            let model = if action == "set_model" {
++                Some(required_arg(request, "model")?)
++            } else {
++                None
++            };
++            let mut catalog = super::local_headless::model_control(
++                &group.group_id,
++                &actor_id,
++                &generation,
++                model.as_deref(),
++            )
++            .map_err(OpError::io)?;
++            if catalog.get("source").is_none() && catalog["models"].is_array() {
++                catalog["source"] = json!(if actor(&group, &actor_id)?.runtime
++                    == cccc_contracts::ActorRuntime::Antigravity
++                {
++                    "Antigravity"
++                } else {
++                    "Magpie"
++                });
++            }
++            object(catalog)
++        }
+         "cancel" => object(
+             json!({"cancelled":super::local_headless::cancel_turn(&group.group_id,&actor_id,&generation).map_err(OpError::io)?}),
+         ),
+         _ => Err(OpError::new(
+             "invalid_action",
+-            "Expected permission, interaction or cancel",
++            "Expected permission, interaction, list_models, set_model or cancel",
+         )),
+     }
+ }
+diff --git a/crates/cccc-daemon/src/session_owner/backend.rs b/crates/cccc-daemon/src/session_owner/backend.rs
+--- a/crates/cccc-daemon/src/session_owner/backend.rs
++++ b/crates/cccc-daemon/src/session_owner/backend.rs
+@@ -266,6 +266,7 @@
+             Mutation::Stop { actor }
+             | Mutation::Permission { actor, .. }
+             | Mutation::Interaction { actor, .. }
++            | Mutation::ModelControl { actor, .. }
+             | Mutation::CancelTurn { actor }
+             | Mutation::EnsureViewer { actor }
+             | Mutation::DetachViewer { actor }
+@@ -439,6 +440,7 @@
+             Mutation::Stop { actor }
+             | Mutation::Permission { actor, .. }
+             | Mutation::Interaction { actor, .. }
++            | Mutation::ModelControl { actor, .. }
+             | Mutation::CancelTurn { actor }
+             | Mutation::EnsureViewer { actor }
+             | Mutation::DetachViewer { actor }
+@@ -546,7 +548,7 @@
+                         })
+                     }
+                     PreparedLaunch::Pty {
+-                        spec,
++                        mut spec,
+                         history,
+                         launch,
+                         ..
+@@ -555,7 +557,8 @@
+                             .env
+                             .get(cccc_core::antigravity_hook::ENV_LAUNCH_ID)
+                             .cloned();
+-                        cccc_runtime::start_actor_with_history(spec, history, launch)
++                        crate::ops::magpie::prepare(&spec.group_id,&spec.actor_id,&mut spec.env,&mut spec.command)
++                        .map_err(io_failure).and_then(|_| cccc_runtime::start_actor_with_history(spec, history, launch)
+                             .map(|status| {
+                                 if let Some(launch_id) = hook_launch_id
+                                     && let Err(error) = cccc_core::antigravity_hook::record_launch(
+@@ -578,7 +581,7 @@
+                             .map_err(|error| {
+                                 let reason = not_started::from_runtime(&error);
+                                 runtime_failure(error).never_started(reason)
+-                            })
++                            }))
+                     }
+                     PreparedLaunch::DeepSeek {
+                         group,
+@@ -882,6 +885,13 @@
+                 .map_err(io_failure)?;
+                 Ok(Value::Null)
+             }
++            Mutation::ModelControl { actor, model } => local_headless::model_control(
++                &actor.group_id,
++                &actor.actor_id,
++                generation(&actor)?,
++                model.as_deref(),
++            )
++            .map_err(io_failure),
+             Mutation::CancelTurn { actor } => {
+                 local_headless::cancel_turn(&actor.group_id, &actor.actor_id, generation(&actor)?)
+                     .map(json)
+@@ -1003,6 +1013,7 @@
+     /// The registration is removed last: until then Start refuses this member,
+     /// so nothing below can touch a newer generation's state.
+     fn forget_member(&self, actor: &ActorRef) -> Result<(), Failure> {
++        crate::ops::magpie::forget(&actor.group_id, &actor.actor_id);
+         // Only this owner could still show or clear a paused confirmation.
+         local_headless::forget_confirmation(&actor.group_id, &actor.actor_id)
+             .map_err(io_failure)?;
+diff --git a/crates/cccc-daemon/src/session_owner/facade.rs b/crates/cccc-daemon/src/session_owner/facade.rs
+--- a/crates/cccc-daemon/src/session_owner/facade.rs
++++ b/crates/cccc-daemon/src/session_owner/facade.rs
+@@ -300,6 +300,10 @@
+             request_id,
+             reply,
+         },
++        Control::ModelControl { model } => Mutation::ModelControl {
++            actor: identity.clone(),
++            model,
++        },
+         Control::CancelTurn => Mutation::CancelTurn {
+             actor: identity.clone(),
+         },
+@@ -327,6 +331,9 @@
+     Interaction {
+         request_id: String,
+         reply: serde_json::Value,
++    },
++    ModelControl {
++        model: Option<String>,
+     },
+     CancelTurn,
+     EnsureViewer,
+diff --git a/crates/cccc-daemon/src/session_owner/protocol.rs b/crates/cccc-daemon/src/session_owner/protocol.rs
+--- a/crates/cccc-daemon/src/session_owner/protocol.rs
++++ b/crates/cccc-daemon/src/session_owner/protocol.rs
+@@ -153,6 +153,10 @@
+         actor: ActorRef,
+         request_id: String,
+         reply: Value,
++    },
++    ModelControl {
++        actor: ActorRef,
++        model: Option<String>,
+     },
+     CancelTurn {
+         actor: ActorRef,
+diff --git a/web/src/components/AgentTab.tsx b/web/src/components/AgentTab.tsx
+--- a/web/src/components/AgentTab.tsx
++++ b/web/src/components/AgentTab.tsx
+@@ -42,6 +42,7 @@
+   useUIStore,
+ } from "../stores";
+ import { ActorAcpControls } from "./headless/ActorAcpControls";
++import { LiveModelPicker } from "./headless/LiveModelPicker";
+ import { HeadlessRuntimePanel } from "./headless/HeadlessRuntimePanel";
+ import { WebModelRuntimePanel } from "./webModel/WebModelRuntimePanel";
+ import { DotsActorPanel } from "./webModel/DotsActorPanel";
+@@ -1054,6 +1055,16 @@
+         </div>
+       ) : null}
+ 
++      {canControl && isVisible && isRunning && !isNativeSession && !isWebModel && (
++        <LiveModelPicker
++          key={actor.id}
++          groupId={groupId}
++          actorId={actor.id}
++          runtime={actor.runtime}
++          running
++          compact
++        />
++      )}
+       {/* Terminal or Status Area */}
+       {/* contain: layout prevents terminal content changes from triggering parent layout recalculation */}
+       <div
+diff --git a/web/src/components/headless/LiveModelPicker.test.tsx b/web/src/components/headless/LiveModelPicker.test.tsx
+new file mode 100644
+--- /dev/null
++++ b/web/src/components/headless/LiveModelPicker.test.tsx
+@@ -0,0 +1,51 @@
++// @vitest-environment happy-dom
++import { act } from "react";
++import { createRoot } from "react-dom/client";
++import { expect, it, vi } from "vite-plus/test";
++import { LiveModelPicker } from "./LiveModelPicker";
++
++const rpc = vi.hoisted(() => vi.fn());
++vi.mock("../../services/api/base", () => ({ apiJson: rpc }));
++vi.mock("react-i18next", () => ({ useTranslation: () => ({ i18n:{language:"zh-CN"} }) }));
++
++it.each(["pi", "codex", "deepseek", "custom", "antigravity"] as const)("switches the running %s member from its edit form and updates the compact panel", async runtime => {
++  Object.assign(globalThis, {IS_REACT_ACT_ENVIRONMENT:true});
++  const host=document.createElement("div");
++  document.body.append(host);
++  const root=createRoot(host);
++  const ids=runtime !== "antigravity" ? ["workbuddy/glm-5.3-flash","gpt/gpt-6.3-astra"] : ["gemini-4-neon-high","claude-sonnet-5-5-medium"];
++  const models=ids.map(id=>({id,name:id}));
++  const writes:unknown[]=[];
++  rpc.mockImplementation(async (url:string, init?:RequestInit) => {
++    expect(url).toBe("/api/v1/groups/group/actors/demo/headless/control");
++    if(!init) return {ok:true,result:{state:{running:true,runtime,generation:"active",model_control:true}}};
++    const req=JSON.parse(String(init.body));
++    if(req.action==="set_model") writes.push(req);
++    return {ok:true,result:{source:runtime==="antigravity"?"Antigravity":"Magpie",mode:["deepseek","custom"].includes(runtime)?"gateway":"native",current:req.model??ids[0],models}};
++  });
++  const props={groupId:"group",actorId:"demo",running:true,runtime};
++  try {
++    await act(async()=>root.render(<><LiveModelPicker {...props} /><LiveModelPicker {...props} compact /></>));
++    const [edit,view]=Array.from(host.querySelectorAll("select"));
++    expect(edit.value).toBe(ids[0]);
++    expect(host.textContent).toContain(runtime==="antigravity"?"Antigravity":"Magpie");
++    await act(async()=>{edit.value=ids[1];edit.dispatchEvent(new Event("change",{bubbles:true}));});
++    expect(writes).toHaveLength(0);
++    await act(async()=>host.querySelectorAll("button")[1].click());
++    expect(writes).toEqual([{action:"set_model",generation:"active",model:ids[1]}]);
++    expect([edit.value,view.value]).toEqual([ids[1],ids[1]]);
++    expect(host.textContent).toContain("已切换");
++  } finally {await act(async()=>root.unmount());host.remove();}
++});
++
++it("hides the picker when there is no live adapter for this member",async()=>{
++  Object.assign(globalThis, {IS_REACT_ACT_ENVIRONMENT:true});
++  const host=document.createElement("div");
++  const root=createRoot(host);
++  rpc.mockClear().mockResolvedValue({ok:true,result:{state:{running:true,runtime:"custom",generation:"active",model_control:false}}});
++  try {
++    await act(async()=>root.render(<LiveModelPicker groupId="group" actorId="local" running runtime="custom"/>));
++    expect(host.querySelector("select")).toBeNull();
++    expect(rpc).toHaveBeenCalledTimes(1);
++  } finally {await act(async()=>root.unmount());}
++});
+diff --git a/web/src/components/headless/LiveModelPicker.tsx b/web/src/components/headless/LiveModelPicker.tsx
+new file mode 100644
+--- /dev/null
++++ b/web/src/components/headless/LiveModelPicker.tsx
+@@ -0,0 +1,138 @@
++import { useCallback, useEffect, useRef, useState } from "react";
++import { RefreshCw } from "lucide-react";
++import { useTranslation } from "react-i18next";
++import { apiJson } from "../../services/api/base";
++import { Button } from "../ui/button";
++
++interface Catalog {
++  source: string | null;
++  endpoint?: string;
++  mode?: "gateway" | "native";
++  default?: string;
++  missing?: number;
++  current: string;
++  models: { id: string; name: string }[];
++}
++interface Props {
++  groupId: string;
++  actorId: string;
++  runtime?: string;
++  running: boolean;
++  compact?: boolean;
++}
++interface SessionState {
++  state: { generation: string; runtime: string; running: boolean; model_control?: boolean } | null;
++}
++
++export function LiveModelPicker({ groupId, actorId, runtime, running, compact }: Props) {
++  const { i18n } = useTranslation();
++  const zh = i18n.language?.startsWith("zh");
++  const url = "/api/v1/groups/" + encodeURIComponent(groupId) + "/actors/" + encodeURIComponent(actorId) + "/headless/control";
++  const [session, setSession] = useState<(Catalog & { generation: string }) | null>(null);
++  const [draft, setDraft] = useState("");
++  const [busy, setBusy] = useState(false);
++  const [error, setError] = useState("");
++  const [notice, setNotice] = useState("");
++  const serial = useRef(0);
++  const request = useCallback(async (change?: { generation: string; model: string }) => {
++    const ticket = ++serial.current;
++    setError("");
++    setNotice("");
++    setBusy(true);
++    try {
++      let generation = change?.generation;
++      if (!generation) {
++        const status = await apiJson<SessionState>(url);
++        if (!status.ok) throw new Error(status.error.message);
++        const active = status.result.state;
++        if (!active?.running || (runtime && active.runtime !== runtime) || !active.model_control) {
++          if (serial.current === ticket) setSession(null);
++          return;
++        }
++        generation = active.generation;
++      }
++      const result = await apiJson<Catalog>(url, {
++        method: "POST",
++        body: JSON.stringify(change ? { ...change, action: "set_model" } : { generation, action: "list_models" }),
++      });
++      if (!result.ok) throw new Error(result.error.message);
++      if (serial.current !== ticket) return;
++      if (change) window.dispatchEvent(new CustomEvent("cccc-model-update", { detail: { url, generation, ...result.result } }));
++      setSession({ ...result.result, generation });
++      setDraft(result.result.current);
++      if (change) setNotice(zh ? "已切换，下一条消息生效" : "Switched for the next message.");
++    } catch (e) {
++      if (serial.current === ticket) {
++        if (!change) setSession(null);
++        setError(e instanceof Error ? e.message : (zh ? "请刷新模型列表" : "Refresh the model list."));
++      }
++    } finally {
++      if (serial.current === ticket) setBusy(false);
++    }
++  }, [url, runtime, zh]);
++
++  useEffect(() => {
++    setSession(null);
++    setError("");
++    setNotice("");
++    if (!running) return;
++    void request();
++    // Keep the member's workspace and its settings dialog in sync.
++    function updated(event: Event) {
++      const data = (event as CustomEvent<Catalog & { url: string; generation: string }>).detail;
++      if (data.url !== url) return;
++      setSession(data);
++      setDraft(data.current);
++      setError("");
++    }
++    window.addEventListener("cccc-model-update", updated);
++    return () => {
++      serial.current++;
++      window.removeEventListener("cccc-model-update", updated);
++    };
++  }, [request, running, url]);
++
++  if (!running || (!session?.source && !error)) return null;
++  const source = session?.source ?? (zh ? "模型" : "Models");
++  const gateway = session?.mode === "gateway";
++  const title = source + (gateway ? (zh ? " · 网关模型" : " · Gateway model") : (zh ? " · 会话模型" : " · Session model"));
++  const refresh = zh ? "刷新当前会话的模型列表" : "Refresh session models";
++  return (
++    <div className={compact ? "shrink-0 px-3 py-2 border-b border-[var(--glass-border-subtle)]" : "mt-4 space-y-2"}>
++      <div className="flex items-center gap-2 text-xs text-[var(--color-text-muted)]">
++        <span className="shrink-0">{compact ? source : title}{session && " · " + session.models.length}</span>
++        <select
++          aria-label={title}
++          disabled={busy || !session}
++          value={draft}
++          onChange={(event) => { setDraft(event.target.value); setNotice(""); }}
++          className="glass-input min-w-0 flex-1 rounded-lg border px-2 py-1.5 text-sm text-[var(--color-text-primary)]"
++        >
++          {session?.default && <option value={session.default}>{zh ? "跟随智能体" : "Agent default"}</option>}
++          {!session || (session.current !== session.default && !session.models.some(m => m.id === session.current)) ? (
++            <option disabled value={session?.current ?? ""}>{busy ? (zh ? "读取中…" : "Loading…") : session?.current ? session.current + (zh ? "（目录外）" : " (unlisted)") : (zh ? "请选择模型" : "Choose a model")}</option>
++          ) : null}
++          {session?.models.map(m => (
++            <option key={m.id} value={m.id}>
++              {m.id === session.current ? "✓ " : ""}{source === "Magpie" ? m.id : m.name}
++            </option>
++          ))}
++        </select>
++        <Button type="button" size="sm" variant="secondary" onClick={() => void request()} disabled={busy} title={refresh} aria-label={refresh}>
++          <RefreshCw size={14} className={busy ? "animate-spin" : ""} />
++        </Button>
++        <Button type="button" size="sm" disabled={!session || busy || !draft || draft === session.current}
++          onClick={() => { if (session) void request({generation: session.generation, model: draft}); }}>
++          {zh ? "切换" : "Switch"}
++        </Button>
++      </div>
++      {!compact && session?.endpoint && <p className="text-xs text-[var(--color-text-secondary)]">{zh ? "本机网关 " : "Local gateway "}<code>{session.endpoint}</code></p>}
++      {!compact && session && <p className="text-xs text-[var(--color-text-muted)]">{gateway
++        ? (zh ? "仅更改此成员发往 Magpie 的模型。终端可能仍显示启动模型，重启后恢复启动设置。" : "Only this member’s Magpie requests change. The terminal may show the startup model. Restart to reset.")
++        : (zh ? "空闲时切换，仅影响这个成员的下一条及后续消息。启动设置保持不变。" : "Switch while idle for this member’s next messages. Startup settings stay unchanged.")}</p>}
++      {!compact && !!session?.missing && <p className="text-xs text-[var(--color-text-muted)]">{zh ? `另有 ${session.missing} 个网关模型尚未载入此会话。` : `${session.missing} gateway models are not loaded in this session.`}</p>}
++      {error && <p role="alert" className="mt-1 text-xs text-rose-500">{error}</p>}
++      {notice && <p role="status" className="mt-1 text-xs text-[var(--color-text-secondary)]">{notice}</p>}
++    </div>
++  );
++}
+diff --git a/web/src/components/modals/ActorConfigModal.tsx b/web/src/components/modals/ActorConfigModal.tsx
+--- a/web/src/components/modals/ActorConfigModal.tsx
++++ b/web/src/components/modals/ActorConfigModal.tsx
+@@ -1,4 +1,5 @@
+ import { LocalSessionsPicker } from "../../features/localSessions/LocalSessionsPicker";
++import { LiveModelPicker } from "../headless/LiveModelPicker";
+ import { RuntimeCategoryPicker } from "../../features/runtimeSwitch/RuntimeCategoryPicker";
+ import {
+   actorRuntimeCategory,
+@@ -2491,6 +2492,10 @@
+                 ) : null}
+                 {!isNativeActor && category !== "native" ? (
+                   <>
++                    {isOpen && canSwitch && isRunning && category === currentCategory &&
++                      runtime === savedRuntime && !isWebModelRuntime(runtime) && (
++                        <LiveModelPicker key={actorId} groupId={groupId} actorId={actorId} runtime={runtime} running />
++                      )}
+                     <div className="mt-4">
+                       <RuntimeConfigurationModePicker
+                         value={editMode}
