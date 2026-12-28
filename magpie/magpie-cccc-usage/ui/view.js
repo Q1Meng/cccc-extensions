@@ -3,7 +3,7 @@
   const el = id => document.getElementById(id);
   const fmt = n => n.toLocaleString("zh-CN");
   const percent = (n, total) => total ? (100 * n / total).toFixed(1) + "%" : "—";
-  const state = { mode: "actor", days: 0, expanded: new Set() };
+  const state = { mode: "actor", period: "0", expanded: new Set() };
   const sumFields = [
     "requests", "input", "output", "read", "write", "reasoning", "cost", "priced",
     "unpriced", "credits", "creditCount", "down", "plain", "plainCount",
@@ -198,23 +198,66 @@
     select.value = options.some(([id]) => id === current) ? current : (options[0]?.[0] ?? "");
   }
 
+  function localDay(date) {
+    return [date.getFullYear(), String(date.getMonth() + 1).padStart(2, "0"),
+      String(date.getDate()).padStart(2, "0")].join("-");
+  }
+
+  function recentDays(days) {
+    const now = new Date();
+    const first = new Date(now.getFullYear(), now.getMonth(), now.getDate() - days + 1);
+    return [localDay(first), localDay(now)];
+  }
+
+  function selectPeriod(value) {
+    const custom = value === "custom";
+    el("date-range").hidden = !custom;
+    if (custom && !el("date-start").value && !el("date-end").value) {
+      const [start, end] = recentDays(Number(state.period) || 7);
+      el("date-start").value = start;
+      el("date-end").value = end;
+    }
+    state.period = value;
+  }
+
+  function dateRange() {
+    if (state.period === "0") return [];
+    if (state.period !== "custom") return recentDays(Number(state.period));
+    const start = el("date-start");
+    const end = el("date-end");
+    let error = "";
+    if (!start.validity.valid || !end.validity.valid) error = "请填写完整的开始和结束日期。";
+    else if (start.valueAsNumber > end.valueAsNumber) error = "开始日期不能晚于结束日期。";
+    el("date-error").textContent = error;
+    start.setAttribute("aria-invalid", String(Boolean(error)));
+    end.setAttribute("aria-invalid", String(Boolean(error)));
+    return error ? null : [start.value, end.value];
+  }
+
   function render() {
     const data = window.ccccUsage;
+    const range = dateRange();
+    el("cards").hidden = el("report").hidden = !data || !range;
     if (!data) {
       el("warning").textContent = "等待 Magpie 插件首次同步。";
       return;
     }
+    const synced = "同步于 " + new Date(data.at).toLocaleString("zh-CN", { hour12: false });
+    if (!range) {
+      el("stamp").textContent = synced;
+      el("warning").textContent = "";
+      return;
+    }
     const group = data.groups.find(g => g.id === el("group").value);
-    const now = new Date();
-    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - state.days + 1);
-    const localDate = d => [d.getFullYear(), String(d.getMonth() + 1).padStart(2,"0"), String(d.getDate()).padStart(2,"0")].join("-");
+    const [start, end] = range;
+    const member = el("member").value;
+    const source = el("source").value;
     const rows = (group?.rows || []).filter(row =>
-      (!state.days || (row.day >= localDate(start) && row.day <= localDate(now))) &&
-      (!el("member").value || el("member").value === row.actor) &&
-      (!el("source").value || el("source").value === row.source));
-    const dates = rows.map(row => row.day).sort();
-    const period = dates.length ? (dates[0] === dates.at(-1) ? dates[0] : dates[0] + " 至 " + dates.at(-1)) + " · " : "";
-    el("stamp").textContent = period + "同步于 " + new Date(data.at).toLocaleString("zh-CN", { hour12: false });
+      (!start || (row.day >= start && row.day <= end)) &&
+      (!member || member === row.actor) && (!source || source === row.source));
+    const dates = start ? range : rows.map(row => row.day).sort();
+    const period = dates[0] === dates.at(-1) ? dates[0] : dates[0] + " 至 " + dates.at(-1);
+    el("stamp").textContent = period ? period + " · " + synced : synced;
     const warnings = [];
     if (Date.now() - data.at > 420000) warnings.push("快照已超过 7 分钟，检查插件是否运行。");
     if (data.incomplete) warnings.push(data.incomplete + " 个会话文件读取不完整，等待下次同步。");
@@ -238,7 +281,13 @@
     for (const b of buttons) b.onclick = () => {
       for (const item of buttons) item.setAttribute("aria-pressed", String(item === b));
       if (id === "mode") state.mode = b.dataset.value;
-      else state.days = Number(b.dataset.value);
+      else selectPeriod(b.dataset.value);
+      state.expanded.clear();
+      render();
+    };
+  }
+  for (const id of ["date-start", "date-end"]) {
+    el(id).oninput = () => {
       state.expanded.clear();
       render();
     };

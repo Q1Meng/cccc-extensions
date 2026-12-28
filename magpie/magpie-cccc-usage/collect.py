@@ -24,7 +24,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -135,6 +135,19 @@ def identifier(kind, value):
     return hashlib.sha256((kind + "\0" + value.strip()).encode()).hexdigest()
 
 
+def member_labels(actors):
+    labels = {}
+    for actor in actors:
+        key = actor["id"]
+        title = " ".join((actor.get("title") or "").split())
+        labels[key] = title[:96] or key
+    counts = Counter(name.casefold() for name in labels.values())
+    for key, name in labels.items():
+        if counts[name.casefold()] > 1:
+            labels[key] = f"{name} · {key}" if name.casefold() != key.casefold() else f"ID {key}"
+    return labels
+
+
 def actor_info(group):
     # The live roster also lists members with no recorded model usage.
     host, port = _resolve_cccc_web()
@@ -147,11 +160,24 @@ def actor_info(group):
         response = client.getresponse()
         if response.status == 200:
             actors = json.loads(response.read())["result"]["actors"]
-            return {a["id"]: (a.get("title") or a["id"])[:96] for a in actors}
-    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+            return member_labels(actors)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException):
         pass
     finally:
         client.close()
+    return None
+
+
+def previous_members(group_id):
+    # Keep the last display names if CCCC is restarting during a refresh.
+    try:
+        script = SNAPSHOT.read_text(encoding="utf8").strip()
+        saved = json.loads(script.removeprefix(PREFIX).removesuffix(";"))
+        for group in saved["groups"]:
+            if group["id"] == group_id:
+                return dict(group["members"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
     return {}
 
 
@@ -160,6 +186,7 @@ class Ownership:
         self.owners = saved.get("owners", {})
         self.seen = saved.get("files", {})
         self.groups = {}
+        self.previous_groups = saved.get("group_keys", {})
         self.current = {}
         self.incomplete = 0
 
@@ -224,6 +251,8 @@ class Ownership:
                 continue
             group = identifier("group", gid + "|" + str(item.get("created_at", "")))
             members = actor_info(gid)
+            if members is None:
+                members = previous_members(gid) if self.previous_groups.get(gid) == group else {}
             self.groups[group] = {
                 "id": gid,
                 "name": (item.get("title") or gid)[:96],
@@ -428,7 +457,10 @@ def refresh(force=False):
     owners.scan(catalog)
     if catalog and not owners.groups:
         raise ValueError("No registered group folders available")
-    signature = [stamp(LOG), stamp(DATA / "registry.json"), owners.current, len(owners.owners)]
+    # Names, numbering and zero-usage members can change without a new request.
+    roster = json.dumps(owners.groups, separators=(",", ":")).encode("utf8")
+    signature = [stamp(LOG), stamp(DATA / "registry.json"), owners.current, len(owners.owners),
+                 hashlib.sha256(roster).hexdigest()]
     if (
         not force
         and SNAPSHOT.exists()
@@ -439,7 +471,9 @@ def refresh(force=False):
         return
     groups = summarize(owners, export_rows(), transfers(owners))
     result = dict(at=round(time.time() * 1000), groups=groups, incomplete=owners.incomplete)
-    index = dict(at=time.time(), owners=owners.owners, files=owners.seen, signature=signature)
+    group_keys = {group["id"]: key for key, group in owners.groups.items()}
+    index = dict(at=time.time(), owners=owners.owners, files=owners.seen, signature=signature,
+                 group_keys=group_keys)
     payload = json.dumps(result, ensure_ascii=True, separators=(",", ":")).replace("<", "\\u003c")
     publish(SNAPSHOT, PREFIX + payload + ";\n")
     publish(INDEX, json.dumps(index, separators=(",", ":")))

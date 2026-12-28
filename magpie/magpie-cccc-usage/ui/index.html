@@ -28,6 +28,12 @@
         <button type="button" data-value="7">7 天</button>
         <button type="button" data-value="30">30 天</button>
         <button type="button" data-value="0" aria-pressed="true">全部</button>
+        <button type="button" data-value="custom" aria-pressed="false" aria-controls="date-range">自定义</button>
+      </div>
+      <div id="date-range" role="group" aria-label="自定义日期范围" hidden>
+        <label>开始日期<input type="date" id="date-start" max="9999-12-31" required aria-describedby="date-error"></label>
+        <label>结束日期<input type="date" id="date-end" max="9999-12-31" required aria-describedby="date-error"></label>
+        <p id="date-error" role="status"></p>
       </div>
     </section>
     <p id="warning" role="status"></p>

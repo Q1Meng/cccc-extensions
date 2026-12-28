@@ -1,6 +1,6 @@
 {
   "name": "magpie-cccc-usage",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "Local, aggregate-only CCCC group and member usage analytics panel for Magpie gateway.",
   "private": true,
   "type": "module",
@@ -22,7 +22,7 @@
     "panels": [
       {
         "slot": "usage",
-        "title": "CCCC · 小组用量",
+        "title": "CCCC 小组用量",
         "file": "ui/index.html"
       }
     ],
