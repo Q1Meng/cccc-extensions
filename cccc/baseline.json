@@ -33,7 +33,7 @@
   "crates/cccc-daemon/src/ops/keeper_route.rs": "b28bb706a794e3c79739d09ce3d6081f4d187b56804ab93d1fc71217e85bcdcd",
   "crates/cccc-daemon/src/ops/keeper_route/brief.rs": "8ceef5332218b5ebac333df18501a8169a4088dca4cecb5373d727d9f28af4b7",
   "crates/cccc-daemon/src/ops/keeper_route/reuse.rs": "6764b4d02f3ff43c8d79f29991a895bd01d0f1716d4a39c3a0bc5aa4aab5c1ca",
-  "crates/cccc-daemon/src/ops/keeper_route/sessions.rs": "c5c1ed386e17e3ef986e0ee2b87f74b147d59088cb54cb0383a1dd105da39e5e",
+  "crates/cccc-daemon/src/ops/keeper_route/sessions.rs": "8f0e6a3c2b7f45dd4cd499a6ec9b8af6dc6d157b33e886df4614ec3942a4bd18",
   "crates/cccc-daemon/src/ops/keeper_route/tests.rs": "73a42e53f58c8d1a290050f1514b6cfe861de47896ddee01e7f420d263827c63",
   "crates/cccc-daemon/src/ops/local_headless/chat_permissions.rs": "37ef758746bc92bba3d81aad21e6130a3566b7a2baf7cdc510e576252358351a",
   "crates/cccc-daemon/src/ops/local_headless/chat_permissions/tests.rs": "dafc1be9271ee2f5c927ea9f3256b8070676ad999596a09b14af8a59db987883",

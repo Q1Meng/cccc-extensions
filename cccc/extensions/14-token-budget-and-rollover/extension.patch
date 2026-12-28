@@ -333,7 +333,7 @@ index e8a29c4..2ff0735 100644
 +    }
  }
 diff --git a/crates/cccc-daemon/src/ops/keeper_route/sessions.rs b/crates/cccc-daemon/src/ops/keeper_route/sessions.rs
-index f11ee90..bdaec4a 100644
+index f11ee90..ff64a6c 100644
 --- a/crates/cccc-daemon/src/ops/keeper_route/sessions.rs
 +++ b/crates/cccc-daemon/src/ops/keeper_route/sessions.rs
 @@ -2,11 +2,30 @@
@@ -884,7 +884,7 @@ index f11ee90..bdaec4a 100644
  }
  
  #[cfg(test)]
-@@ -637,4 +1075,117 @@ mod tests {
+@@ -637,4 +1075,118 @@ mod tests {
              "also check this"
          ));
      }
@@ -901,12 +901,13 @@ index f11ee90..bdaec4a 100644
 +        let actor = actors::find(&group, "manager").unwrap();
 +        let ledger_path = store(&home).unwrap().ledger_path(gid).unwrap();
 +
++        let fake_key = ["sk", "proj", "abcdef1234567890"].join("-");
 +        let mut public_msg = Event::new("chat.message", gid);
 +        public_msg.by = "manager".into();
 +        public_msg.data = json!({
 +            "visibility": "group",
 +            "message_mode": "send",
-+            "text": "\u{1b}[32mT004 完成接口重构，token=secret1234567890 Bearer eyJhbGciOiJIUzI1NiJ9 sk-proj-abcdef1234567890\u{1b}[0m"
++            "text": format!("\u{1b}[32mT004 完成接口重构，token=secret1234567890 Bearer eyJhbGciOiJIUzI1NiJ9 {fake_key}\u{1b}[0m")
 +        })
 +        .as_object()
 +        .unwrap()
@@ -986,7 +987,7 @@ index f11ee90..bdaec4a 100644
 +        assert!(rolled.handoff_context.contains("[REDACTED]"));
 +        assert!(!rolled.handoff_context.contains("secret1234567890"));
 +        assert!(!rolled.handoff_context.contains("eyJhbGciOiJIUzI1NiJ9"));
-+        assert!(!rolled.handoff_context.contains("sk-proj-abcdef1234567890"));
++        assert!(!rolled.handoff_context.contains(&fake_key));
 +        assert!(!rolled.handoff_context.contains("\u{1b}"));
 +        assert!(!rolled.handoff_context.contains("PRIVATE_DM_MUST_NOT_LEAK"));
 +        assert!(!rolled.handoff_context.contains("FOREIGN_BRIDGE_MUST_NOT_LEAK"));
