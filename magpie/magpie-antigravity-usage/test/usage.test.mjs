@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { extract, resolveAgyCli } from "../usage.js";
+import { copyFile, mkdir, mkdtemp, rmdir, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { extract } from "../usage.js";
 
 test("extract parses dynamic groups and legacy buckets while stripping account fields", () => {
   const parsed = extract({
@@ -42,8 +46,27 @@ test("extract rejects non-success or empty responses", () => {
   assert.throws(() => extract({ status: "SUCCESS", command: { name: "usage", data: { groups: [] } } }));
 });
 
-test("resolveAgyCli honors AGY_EXE and platform defaults", async () => {
-  assert.equal(await resolveAgyCli({ AGY_EXE: "/custom/agy" }, "linux"), "/custom/agy");
+test("resolveAgyCli prefers AGY_EXE, then a sibling installation, then PATH", async t => {
+  // A real CCCC install may already be next to this plugin. Probe an isolated layout.
+  const root = await mkdtemp(join(tmpdir(), "agy-usage-"));
+  const plugins = join(root, "extensions", "magpie", "panel");
+  const modulePath = join(plugins, "usage.mjs");
+  const sibling = join(root, "CCCC", "agy.exe");
+  t.after(async () => {
+    for (const file of [sibling, modulePath]) {
+      await unlink(file).catch(error => { if (error.code !== "ENOENT") throw error; });
+    }
+    for (const dir of [join(root, "CCCC"), plugins, join(root, "extensions", "magpie"), join(root, "extensions"), root]) {
+      await rmdir(dir);
+    }
+  });
+  await mkdir(plugins, { recursive: true });
+  await mkdir(join(root, "CCCC"));
+  await copyFile(new URL("../usage.js", import.meta.url), modulePath);
+  const { resolveAgyCli } = await import(pathToFileURL(modulePath).href);
   assert.equal(await resolveAgyCli({}, "linux"), "agy");
   assert.equal(await resolveAgyCli({}, "win32"), "agy.exe");
+  await writeFile(sibling, "");
+  assert.equal(await resolveAgyCli({}, "win32"), sibling);
+  assert.equal(await resolveAgyCli({ AGY_EXE: "/custom/agy" }, "win32"), "/custom/agy");
 });
